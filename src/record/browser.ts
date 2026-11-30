@@ -16,11 +16,16 @@ export interface CdpSession {
   detach(): Promise<void>;
 }
 
+export interface BrowserElement {
+  screenshot(options: { path: string; type?: 'png' }): Promise<unknown>;
+}
+
 export interface BrowserPage {
   goto(url: string, options?: Record<string, unknown>): Promise<unknown>;
   url(): string;
   content(): Promise<string>;
   click(selector: string): Promise<void>;
+  $(selector: string): Promise<BrowserElement | null>;
   $eval<T>(selector: string, fn: (element: never) => T): Promise<T>;
   evaluate<T>(fn: (...args: never[]) => T, ...args: unknown[]): Promise<Awaited<T>>;
   waitForFunction(fn: (...args: never[]) => unknown, options?: Record<string, unknown>, ...args: unknown[]): Promise<unknown>;
