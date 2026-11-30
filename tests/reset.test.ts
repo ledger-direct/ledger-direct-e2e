@@ -7,6 +7,8 @@ import { runCases } from '../src/runner/run.js';
 
 const RLUSD = { code: 'RLUSD', issuer: 'rQhWct2fv4Vc4KRjRgMrxa8xPN9Zx9iLKV' };
 const USDC = { code: 'USDC', issuer: 'rHuGNhqTG32mfmAvWA8hUyWRLV3tCSwKQt' };
+const absent = <T extends object>(asset: T) => ({ ...asset, state: 'absent' as const });
+const notIssuing = <T extends object>(asset: T) => ({ ...asset, state: 'not-issuing' as const });
 
 /**
  * After a testnet reset the stablecoin issuers are gone until Ripple and Circle create them
@@ -15,7 +17,7 @@ const USDC = { code: 'USDC', issuer: 'rHuGNhqTG32mfmAvWA8hUyWRLV3tCSwKQt' };
  */
 describe('a missing issuer after a testnet reset', () => {
   it('is withdrawn while the network is younger than the window, with the reason', () => {
-    const { withdrawn, stillMissing } = judgeIssuers({ ledgerIndex: 22_326, missing: [RLUSD, USDC] });
+    const { withdrawn, stillMissing } = judgeIssuers({ ledgerIndex: 22_326, missing: [absent(RLUSD), absent(USDC)] });
     expect(withdrawn.map((a) => a.code)).toEqual(['RLUSD', 'USDC']);
     expect(stillMissing).toEqual([]);
     expect(withdrawn[0].reason).toMatch(/RLUSD withdrawn: its issuer rQhWct2f\w+ is not on the testnet, which started again about 0\.8 days ago \(ledger 22326\)/);
@@ -23,11 +25,19 @@ describe('a missing issuer after a testnet reset', () => {
 
   it('stays in from the window on: no reset explains it any more', () => {
     for (const ledgerIndex of [RESET_WINDOW_LEDGERS, RESET_WINDOW_LEDGERS + 1, 2_000_000]) {
-      const { withdrawn, stillMissing } = judgeIssuers({ ledgerIndex, missing: [RLUSD] });
+      const { withdrawn, stillMissing } = judgeIssuers({ ledgerIndex, missing: [absent(RLUSD)] });
       expect(withdrawn, String(ledgerIndex)).toEqual([]);
       expect(stillMissing[0].reason).toMatch(/longer than a reset explains; has it come back under another address\?/);
     }
-    expect(judgeIssuers({ ledgerIndex: RESET_WINDOW_LEDGERS - 1, missing: [RLUSD] }).withdrawn).toHaveLength(1);
+    expect(judgeIssuers({ ledgerIndex: RESET_WINDOW_LEDGERS - 1, missing: [absent(RLUSD)] }).withdrawn).toHaveLength(1);
+  });
+
+  it('names an account at the issuer\'s address that does not issue, in and after the window', () => {
+    const fresh = judgeIssuers({ ledgerIndex: 119_980, missing: [notIssuing(RLUSD)] });
+    expect(fresh.withdrawn[0].reason).toMatch(/RLUSD withdrawn: its issuer rQhWct2f\w+ has an account on the testnet that does not issue \(no DefaultRipple\), which started again about 4\.5 days ago/);
+    expect(fresh.withdrawn[0]).not.toHaveProperty('state');
+    const late = judgeIssuers({ ledgerIndex: RESET_WINDOW_LEDGERS, missing: [notIssuing(RLUSD)] });
+    expect(late.stillMissing[0].reason).toMatch(/does not issue \(no DefaultRipple\), about 7 days .* has it come back under another address\?/);
   });
 
   it('withdraws nothing when every issuer is there, however young the network', () => {
@@ -41,12 +51,17 @@ describe('a missing issuer after a testnet reset', () => {
 });
 
 describe('the XRPL ledger', () => {
-  /** A client that answers the ledger index and knows only the issuers in `existing`. */
-  const ledgerWith = (ledgerIndex: number, existing: string[]): XrplLedger => {
+  /**
+   * A client that answers the ledger index and knows the issuers in `existing`, set up to issue
+   * (Flags as on the testnet RLUSD issuer, DefaultRipple among them, above 2^31), and the
+   * accounts in `notIssuing`, which exist without any flag.
+   */
+  const ledgerWith = (ledgerIndex: number, existing: string[], notIssuing: string[] = []): XrplLedger => {
     const client = {
       request: async (request: { command: string; account?: string }) => {
         if (request.command === 'ledger') return { result: { ledger_index: ledgerIndex } };
-        if (existing.includes(request.account ?? '')) return { result: { account_data: {} } };
+        if (existing.includes(request.account ?? '')) return { result: { account_data: { Flags: 3_248_095_232 } } };
+        if (notIssuing.includes(request.account ?? '')) return { result: { account_data: { Flags: 0 } } };
         throw Object.assign(new Error('Account not found.'), { data: { error: 'actNotFound' } });
       },
     };
@@ -60,6 +75,15 @@ describe('the XRPL ledger', () => {
     const withdrawn = await ledger.withdrawMissingIssuers();
     expect(withdrawn.map((a) => a.code)).toEqual(['RLUSD']);
     expect(ledger.assets().map((a) => a.code)).toEqual(['XRP', 'USDC']);
+  });
+
+  it('withdraws an asset whose issuer address is an account that does not issue', async () => {
+    const ledger = ledgerWith(119_980, [], [RLUSD.issuer]);
+    const withdrawn = await ledger.withdrawMissingIssuers();
+    expect(withdrawn.map((a) => a.code)).toEqual(['RLUSD', 'USDC']);
+    expect(withdrawn[0].reason).toMatch(/does not issue \(no DefaultRipple\)/);
+    expect(withdrawn[1].reason).toMatch(/is not on the testnet/);
+    expect(ledger.assets().map((a) => a.code)).toEqual(['XRP']);
   });
 
   it('keeps every asset when the reset is older than the window: the run fails on the missing one', async () => {

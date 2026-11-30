@@ -332,8 +332,18 @@ reserve back.
 
 `wallet ensure` is the safety net for what still drains the treasury (a run killed before it could
 return anything, a testnet reset): it asks the faucet for XRP and buys stablecoins on the DEX until
-the minimums hold, and fails naming the shortfall otherwise. The e2e workflows run it before the
-cases, so a dry treasury fails there and not with `tecUNFUNDED_PAYMENT` in the middle of a run.
+the minimums hold, and fails naming the shortfall and what the DEX answered (`buy 10.00 RLUSD:
+tecKILLED` is an empty book) otherwise. The e2e workflows run it before the cases, so a dry treasury
+fails there and not with `tecUNFUNDED_PAYMENT` in the middle of a run.
+
+**After a testnet reset.** A reset deletes the stablecoin issuers until Ripple and Circle create them
+again. While the network is younger than seven days of ledgers (validated ledger index below 186 000),
+`wallet ensure` and every run do without an asset whose issuer is not back, with a warning that is a
+GitHub annotation in Actions; the cases that need it are skipped. Later a missing issuer fails the run:
+it may have come back under another address, which goes into the core's registry and
+`src/chains/xrpl/assets.ts`, never a guess. Back means issuing: an account at the issuer's address
+counts only with DefaultRipple set, which only the holder of its key can switch on; an address that
+somebody merely sent the reserve to stays missing.
 
 **Two runs, one treasury.** Every plugin repository's runs pay from the same CI treasury. Two runs that
 sign at the same moment get the same sequence number, and the second submit answers `tefPAST_SEQ`.
