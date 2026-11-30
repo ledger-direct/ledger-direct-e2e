@@ -1,4 +1,4 @@
-import { appendFile, readFile, stat } from 'node:fs/promises';
+import { appendFile, chmod, readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { Asset, BASE_FEE, Horizon, Keypair, Networks, Operation, TransactionBuilder, type xdr } from '@stellar/stellar-sdk';
@@ -60,6 +60,7 @@ export async function loadOrCreateKeys(walletFile: string, env: NodeJS.ProcessEn
     let prefix = '';
     try {
       await stat(walletFile);
+      await chmod(walletFile, 0o600);
       const current = await readFile(walletFile, 'utf8');
       if (current.length > 0 && !current.endsWith('\n')) prefix = '\n';
     } catch {
@@ -135,14 +136,26 @@ export async function ensureAccounts(keys: Keys, treasury: Keypair | undefined, 
     for (const op of operations) builder.addOperation(op);
     const tx = builder.build();
     tx.sign(kp);
-    const r = await server.submitTransaction(tx);
-    steps.push({ account: kp.publicKey(), action, hash: r.hash });
+    try {
+      const r = await server.submitTransaction(tx);
+      steps.push({ account: kp.publicKey(), action, hash: r.hash });
+    } catch (error) {
+      // Not fatal: the checks that follow withhold exactly the codes that needed this step.
+      steps.push({ account: kp.publicKey(), action: `${action} FAILED: ${submitError(error)}` });
+    }
   };
 
+  // One trust line per transaction, and only to an issuer that exists: after a reset of the
+  // testnet Circle's issuers may be missing for a while, and that must cost T0b/T1, not the run.
   const merchant = (await testnetAccount(get, keys.merchant.publicKey()))!;
   const wanted = [TESTNET_REGISTRY.USDC, TESTNET_REGISTRY.EURC, { code: TEST_ASSET_CODE, issuer: keys.testIssuer.publicKey() }];
-  const missing = wanted.filter((a) => !hasTrustline(merchant, a.code, a.issuer));
-  await submit(keys.merchant, missing.map((a) => Operation.changeTrust({ asset: new Asset(a.code, a.issuer) })), `trust lines ${missing.map((a) => a.code).join(', ')}`);
+  for (const asset of wanted.filter((a) => !hasTrustline(merchant, a.code, a.issuer))) {
+    if (!(await testnetAccount(get, asset.issuer))) {
+      steps.push({ account: keys.merchant.publicKey(), action: `trust line ${asset.code} skipped: issuer ${asset.issuer} not found on testnet` });
+      continue;
+    }
+    await submit(keys.merchant, [Operation.changeTrust({ asset: new Asset(asset.code, asset.issuer) })], `trust line ${asset.code}`);
+  }
 
   const memoReq = (await testnetAccount(get, keys.memoRequired.publicKey()))!;
   if (!memoRequired(memoReq)) {
@@ -151,7 +164,7 @@ export async function ensureAccounts(keys: Keys, treasury: Keypair | undefined, 
 
   if (treasury) {
     const account = await testnetAccount(get, treasury.publicKey());
-    if (account && !hasTrustline(account, TESTNET_REGISTRY.USDC.code, TESTNET_REGISTRY.USDC.issuer)) {
+    if (account && (await testnetAccount(get, TESTNET_REGISTRY.USDC.issuer)) && !hasTrustline(account, TESTNET_REGISTRY.USDC.code, TESTNET_REGISTRY.USDC.issuer)) {
       await submit(treasury, [Operation.changeTrust({ asset: new Asset(TESTNET_REGISTRY.USDC.code, TESTNET_REGISTRY.USDC.issuer) })], 'treasury trust line USDC (T0b counter-check)');
     }
   }
@@ -223,6 +236,12 @@ export async function checkRequirements(codes: Sep7Code[], get: HorizonGet = hor
     out.set(code.id, results);
   }
   return out;
+}
+
+/** Horizon's result codes when it has them (op_no_issuer, …), else the message. */
+function submitError(error: unknown): string {
+  const codes = (error as { response?: { data?: { extras?: { result_codes?: unknown } } } }).response?.data?.extras?.result_codes;
+  return codes ? JSON.stringify(codes) : error instanceof Error ? error.message : String(error);
 }
 
 function short(address: string): string {

@@ -49,16 +49,23 @@ export async function sep7CodesCommand(options: Sep7CodesOptions): Promise<Sep7C
   const pngs: Record<string, string> = {};
   let overview: string | undefined;
   if (options.png) {
-    const rendered = await renderPngs(codes, options.outDir, generatedAt.slice(0, 10));
+    const rendered = await renderPngs(codes, options.outDir, generatedAt.slice(0, 10), withheld);
     for (const [id, file] of Object.entries(rendered.cards)) pngs[id] = basename(file);
     overview = rendered.overview;
   }
-  await writeSvgs(codes, join(options.outDir, 'svg'));
+  await writeSvgs(codes, join(options.outDir, 'svg'), withheld);
 
   const counterChecks: CounterCheck[] = [];
   if (options.counterCheck) {
     if (!treasury) throw new Error('LEDGERDIRECT_TESTNET_STELLAR_TREASURY_SEED is not set: the counter-check pays from the treasury');
-    for (const code of codes.filter((c) => c.counterCheck)) counterChecks.push(await counterCheck(code, treasury));
+    for (const code of codes.filter((c) => c.counterCheck)) {
+      try {
+        counterChecks.push(await counterCheck(code, treasury));
+      } catch (error) {
+        // Before anything was signed (account load, spend guard): this code failed, the others still run.
+        counterChecks.push({ id: code.id, status: 'failed', detail: error instanceof Error ? error.message : String(error) });
+      }
+    }
   }
 
   const report = buildReport({ generatedAt, accounts, registry, codes, checks, pngs, counterChecks, withheld });

@@ -72,7 +72,11 @@ export async function coreStellarUri(intent: { destination: string; memo: number
   try {
     const { stdout } = await promisify(execFile)('php', ['-r', script, JSON.stringify(data), intent.amount], { timeout: 20_000 });
     return stdout.trim();
-  } catch {
-    return null;
+  } catch (error) {
+    // No php on the PATH is a missing prerequisite; anything the core says is a result.
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    const stderr = (error as { stderr?: string }).stderr ?? '';
+    const stdout = (error as { stdout?: string }).stdout ?? '';
+    throw new Error(`the core could not build the URI: ${(stderr || stdout || String(error)).trim()}`);
   }
 }

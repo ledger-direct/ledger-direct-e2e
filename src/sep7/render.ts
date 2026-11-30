@@ -51,6 +51,23 @@ async function cardHtml(code: Sep7Code): Promise<string> {
   </div>`;
 }
 
+/**
+ * A withheld code's card has no QR code: its file is overwritten, so a PNG or SVG from an
+ * earlier run cannot be taken for a current code (nothing in the output folder is deleted).
+ */
+function withheldCardHtml(item: Withheld): string {
+  return `<div class="card">
+    <div class="head"><span class="id">${escapeHtml(item.id)}</span><span class="net">Stellar testnet</span></div>
+    <div class="warning">Withheld: no valid code in this run</div>
+    <div class="label">Reason</div><div class="text">${escapeHtml(item.reason)}</div>
+  </div>`;
+}
+
+export interface Withheld {
+  id: string;
+  reason: string;
+}
+
 function page(body: string): string {
   return `<!doctype html><html><head><meta charset="utf-8"><style>${STYLE}</style></head><body>${body}</body></html>`;
 }
@@ -60,7 +77,7 @@ export interface Rendered {
   overview: string;
 }
 
-export async function renderPngs(codes: Sep7Code[], outDir: string, generatedOn: string): Promise<Rendered> {
+export async function renderPngs(codes: Sep7Code[], outDir: string, generatedOn: string, withheld: Withheld[] = []): Promise<Rendered> {
   await mkdir(outDir, { recursive: true });
   const cards: Record<string, string> = {};
   const html: string[] = [];
@@ -75,6 +92,10 @@ export async function renderPngs(codes: Sep7Code[], outDir: string, generatedOn:
       const file = join(outDir, `${code.id}.png`);
       await (await tab.$('.card'))!.screenshot({ path: file, type: 'png' });
       cards[code.id] = file;
+    }
+    for (const item of withheld) {
+      await tab.goto('data:text/html;base64,' + Buffer.from(page(`<div style="padding:12px;display:inline-block">${withheldCardHtml(item)}</div>`)).toString('base64'));
+      await (await tab.$('.card'))!.screenshot({ path: join(outDir, `${item.id}.png`), type: 'png' });
     }
     const overviewBody = `<div class="page" style="display:inline-block">
       <h1>SEP-7 test codes, Stellar testnet</h1>
@@ -91,7 +112,14 @@ export async function renderPngs(codes: Sep7Code[], outDir: string, generatedOn:
 }
 
 /** The QR codes alone as SVG files, for anyone who wants to print or rescale them. */
-export async function writeSvgs(codes: Sep7Code[], outDir: string): Promise<void> {
+export async function writeSvgs(codes: Sep7Code[], outDir: string, withheld: Withheld[] = []): Promise<void> {
   await mkdir(outDir, { recursive: true });
   for (const code of codes) await writeFile(join(outDir, `${code.id}.svg`), await qrSvg(code.uri));
+  for (const item of withheld) await writeFile(join(outDir, `${item.id}.svg`), withheldSvg(item));
+}
+
+export function withheldSvg(item: Withheld): string {
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="80" viewBox="0 0 400 80"><rect width="400" height="80" fill="#fde2e1"/>` +
+    `<text x="16" y="34" font-family="sans-serif" font-size="18" font-weight="700" fill="#a1150f">${escapeHtml(item.id)}: withheld</text>` +
+    `<text x="16" y="60" font-family="sans-serif" font-size="12" fill="#a1150f">no valid code in this run, see SEP7-Testcodes.md</text></svg>`;
 }

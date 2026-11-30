@@ -47,11 +47,20 @@ export async function counterCheck(code: Sep7Code, treasury: Keypair): Promise<C
   if (request.memo !== undefined) builder.addMemo(request.memoType === 'MEMO_TEXT' ? Memo.text(request.memo) : Memo.id(request.memo));
   const tx = builder.build();
   tx.sign(treasury);
-  const submitted = await server.submitTransaction(tx);
-  const hash = submitted.hash;
+  const hash = Buffer.from(tx.hash()).toString('hex');
   const explorer = TESTNET_EXPLORER_TX + hash;
+  try {
+    await server.submitTransaction(tx);
+  } catch (error) {
+    return { id: code.id, status: 'failed', detail: `submission failed: ${error instanceof Error ? error.message : String(error)}`, hash, explorer };
+  }
 
-  const page = await server.payments().forAccount(request.destination).order('desc').limit(20).join('transactions').call();
+  let page;
+  try {
+    page = await server.payments().forAccount(request.destination).order('desc').limit(20).join('transactions').call();
+  } catch (error) {
+    return { id: code.id, status: 'failed', detail: `sent, but reading it back failed: ${error instanceof Error ? error.message : String(error)}`, hash, explorer };
+  }
   const arrived = parseStellarIncoming(page.records as unknown[], request.destination, TESTNET_EXPLORER_TX).find((p) => p.hash === hash);
   if (!arrived) return { id: code.id, status: 'failed', detail: 'the payment is not among the destination\'s payments', hash, explorer };
 

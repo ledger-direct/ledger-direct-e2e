@@ -5,7 +5,8 @@ import { Keypair } from '@stellar/stellar-sdk';
 import { describe, expect, it } from 'vitest';
 import { PUBLIC_HORIZON, TESTNET_HORIZON, TESTNET_PASSPHRASE, TESTNET_REGISTRY } from '../src/chains/stellar/assets.js';
 import { parseSep7Pay, rawUrlEncode, sep7PayUri } from '../src/chains/stellar/sep7.js';
-import { checkRequirements, loadOrCreateKeys, SEP7_ROLES, type HorizonGet } from '../src/sep7/accounts.js';
+import { checkRequirements, ensureAccounts, loadOrCreateKeys, SEP7_ROLES, type HorizonGet } from '../src/sep7/accounts.js';
+import { writeSvgs } from '../src/sep7/render.js';
 import { sep7Codes } from '../src/sep7/codes.js';
 import { checkRegistry, coreStellarUri, parseRegistryTestnet } from '../src/sep7/core.js';
 import { buildReport, reportMarkdown } from '../src/sep7/report.js';
@@ -112,7 +113,7 @@ describe('the accounts', () => {
   it('creates missing seeds into the wallet file without printing them, and reuses them next time', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'ld-sep7-'));
     const file = join(dir, 'testnet.env');
-    await writeFile(file, 'EXISTING=1', { mode: 0o600 });
+    await writeFile(file, 'EXISTING=1', { mode: 0o644 });
     const env: NodeJS.ProcessEnv = {};
     const first = await loadOrCreateKeys(file, env);
     expect(first.created).toEqual(Object.values(SEP7_ROLES));
@@ -176,6 +177,38 @@ describe('checking the state on Horizon', () => {
     const results = await checkRequirements(sep7Codes(accounts), fake(404, false));
     const failed = [...results].filter(([, checks]) => checks.some((c) => !c.ok)).map(([id]) => id);
     expect(failed).toEqual(['T3', 'T3b']);
+  });
+});
+
+describe('a testnet reset that took an issuer', () => {
+  it('skips the trust line to a missing issuer instead of failing the run', async () => {
+    const keys = { merchant: Keypair.random(), memoRequired: Keypair.random(), testIssuer: Keypair.random() };
+    const get: HorizonGet = async (_base, path) => {
+      if (path === `/accounts/${TESTNET_REGISTRY.EURC.issuer}`) return { status: 404, body: null };
+      if (path === `/accounts/${keys.merchant.publicKey()}`) {
+        return { status: 200, body: { balances: [
+          { asset_type: 'credit_alphanum4', asset_code: 'USDC', asset_issuer: TESTNET_REGISTRY.USDC.issuer },
+          { asset_type: 'credit_alphanum12', asset_code: 'LDTEST', asset_issuer: keys.testIssuer.publicKey() },
+        ] } };
+      }
+      if (path === `/accounts/${keys.memoRequired.publicKey()}`) return { status: 200, body: { balances: [], data: { 'config.memo_required': 'MQ==' } } };
+      return { status: 200, body: { balances: [] } };
+    };
+    const steps = await ensureAccounts(keys, undefined, get);
+    expect(steps).toEqual([{ account: keys.merchant.publicKey(), action: `trust line EURC skipped: issuer ${TESTNET_REGISTRY.EURC.issuer} not found on testnet` }]);
+  });
+});
+
+describe('withheld codes in the output folder', () => {
+  it('overwrite the QR code of an earlier run instead of leaving it', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'ld-sep7-'));
+    const [t0, t4] = sep7Codes(accounts).filter((c) => c.id === 'T0' || c.id === 'T4');
+    await writeSvgs([t0!, t4!], dir);
+    expect(await readFile(join(dir, 'T4.svg'), 'utf8')).toContain('<path');
+    await writeSvgs([t0!], dir, [{ id: 'T4', reason: 'mainnet Horizon answered 200' }]);
+    const t4svg = await readFile(join(dir, 'T4.svg'), 'utf8');
+    expect(t4svg).toContain('T4: withheld');
+    expect(t4svg).not.toContain('<path');
   });
 });
 
