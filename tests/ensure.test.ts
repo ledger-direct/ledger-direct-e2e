@@ -4,7 +4,7 @@ import { ensureTreasury, isAccountNotFound, type EnsureDeps, type Stablecoin, ty
 const minimums = { xrp: 50, tokens: { RLUSD: 10, USDC: 10 } as Partial<Record<Stablecoin, number>> };
 
 /** A treasury whose balances the faucet and the DEX change, as configured per test. */
-function treasury(start: TreasuryState, effects: { faucet?: number; fills?: Partial<Record<Stablecoin, number>>; xrpPerBuy?: number; xrpPerLine?: number; limits?: Partial<Record<Stablecoin, string>> } = {}) {
+function treasury(start: TreasuryState, effects: { faucet?: number; fills?: Partial<Record<Stablecoin, number>>; answers?: Partial<Record<Stablecoin, string>>; xrpPerBuy?: number; xrpPerLine?: number; limits?: Partial<Record<Stablecoin, string>> } = {}) {
   let state: TreasuryState = { xrp: start.xrp, tokens: { ...start.tokens } };
   const limits: Partial<Record<Stablecoin, string>> = { ...(effects.limits ?? { RLUSD: '1000000', USDC: '1000000' }) };
   const calls = { fund: 0, buy: [] as string[], lines: [] as string[] };
@@ -24,7 +24,7 @@ function treasury(start: TreasuryState, effects: { faucet?: number; fills?: Part
       calls.buy.push(`${amount} ${coin}`);
       const filled = effects.fills?.[coin] ?? Number(amount);
       state = { xrp: state.xrp - (effects.xrpPerBuy ?? 0), tokens: { ...state.tokens, [coin]: (state.tokens[coin] ?? 0) + filled } };
-      return 'tesSUCCESS';
+      return effects.answers?.[coin] ?? 'tesSUCCESS';
     },
     pause: async () => {},
     log: () => {},
@@ -143,6 +143,12 @@ describe('ensureTreasury', () => {
   it('fails when the DEX book cannot fill the purchase', async () => {
     const { deps } = treasury({ xrp: 100, tokens: { RLUSD: 20, USDC: 2 } }, { fills: { USDC: 1 } });
     await expect(ensureTreasury(minimums, deps)).rejects.toThrow('USDC 3 < 10');
+  });
+
+  it('names what the DEX answered when a purchase leaves the treasury short', async () => {
+    // An empty book: the immediate-or-cancel offer is killed and nothing arrives.
+    const { deps } = treasury({ xrp: 100, tokens: { RLUSD: 0, USDC: 20 } }, { fills: { RLUSD: 0 }, answers: { RLUSD: 'tecKILLED' } });
+    await expect(ensureTreasury(minimums, deps)).rejects.toThrow('RLUSD 0 < 10 (buy 10.00 RLUSD: tecKILLED); a run would fail mid-way');
   });
 });
 
