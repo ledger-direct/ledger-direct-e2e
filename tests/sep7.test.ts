@@ -232,4 +232,22 @@ describe('the report', () => {
     expect(md).toContain('- **T4**: mainnet Horizon answered 200');
     expect(md).not.toMatch(/\bS[A-Z2-7]{55}\b/);
   });
+
+  it('keeps a table row whole when a detail holds a pipe, a backslash or a line break', () => {
+    const codes = sep7Codes(accounts).filter((c) => c.id === 'T0');
+    const report = buildReport({
+      generatedAt: '2026-11-30T12:00:00Z',
+      accounts,
+      registry: { status: 'matches', detail: 'equal' },
+      codes,
+      checks: new Map([['T0', [{ requirement: codes[0]!.requires[0]!, ok: false, detail: 'Horizon said a|b, then C:\\tmp\\|\nand more' }]]]),
+      pngs: {},
+      counterChecks: [],
+      withheld: [],
+    });
+    const row = reportMarkdown(report).split('\n').find((line) => line.startsWith('| T0 |'))!;
+    expect(row).toContain('✗ Horizon said a\\|b, then C:\\\\tmp\\\\\\| and more');
+    // Seven cells: no pipe of the detail ends one.
+    expect(row.split(/(?<!\\)\|/)).toHaveLength(9);
+  });
 });

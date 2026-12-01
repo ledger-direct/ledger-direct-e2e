@@ -55,8 +55,9 @@ export function buildReport(input: {
   };
 }
 
+/** Text for one cell of a Markdown table. The backslash first, so that the one put before a `|` stays one. */
 function cell(text: string): string {
-  return text.replace(/\|/g, '\\|').replace(/\n/g, ' ');
+  return text.replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/\n/g, ' ');
 }
 
 export function reportMarkdown(report: Sep7Report): string {
