@@ -83,6 +83,9 @@
 - `ld-e2e record --color-scheme light|dark` (MCP: `colorScheme`), `light` by default: what the pages see as
   `prefers-color-scheme`. Headless Chrome took the system's before, so a Mac in dark mode filmed a dark payment
   page. The default folder name includes the scheme; `recording.json` records it always.
+- undici 8 (from 7), which needs Node 22.19 or newer; `engines` says so (before: 22.12). A request
+  to a Magento dev shop with a self-signed certificate goes through the package's own `fetch`:
+  undici 8 refuses a request that Node's built-in `fetch` sends over its connections.
 
 ## 0.2.0
 
