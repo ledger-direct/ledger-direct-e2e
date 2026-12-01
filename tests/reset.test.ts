@@ -1,12 +1,14 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import type { Ledger, WithdrawnAsset } from '../src/chains/chain.js';
+import { TESTNET_ISSUED } from '../src/chains/xrpl/assets.js';
 import { XrplLedger } from '../src/chains/xrpl/ledger.js';
 import { daysSinceReset, judgeIssuers, RESET_WINDOW_LEDGERS, warn } from '../src/chains/xrpl/reset.js';
 import type { Driver } from '../src/drivers/driver.js';
 import { runCases } from '../src/runner/run.js';
 
-const RLUSD = { code: 'RLUSD', issuer: 'rQhWct2fv4Vc4KRjRgMrxa8xPN9Zx9iLKV' };
-const USDC = { code: 'USDC', issuer: 'rHuGNhqTG32mfmAvWA8hUyWRLV3tCSwKQt' };
+// The issuers the ledger asks for: the ones of the asset table, whatever address they have.
+const RLUSD = { code: 'RLUSD', issuer: TESTNET_ISSUED.RLUSD.issuer };
+const USDC = { code: 'USDC', issuer: TESTNET_ISSUED.USDC.issuer };
 const absent = <T extends object>(asset: T) => ({ ...asset, state: 'absent' as const });
 const notIssuing = <T extends object>(asset: T) => ({ ...asset, state: 'not-issuing' as const });
 
@@ -20,7 +22,7 @@ describe('a missing issuer after a testnet reset', () => {
     const { withdrawn, stillMissing } = judgeIssuers({ ledgerIndex: 22_326, missing: [absent(RLUSD), absent(USDC)] });
     expect(withdrawn.map((a) => a.code)).toEqual(['RLUSD', 'USDC']);
     expect(stillMissing).toEqual([]);
-    expect(withdrawn[0].reason).toMatch(/RLUSD withdrawn: its issuer rQhWct2f\w+ is not on the testnet, which started again about 0\.8 days ago \(ledger 22326\)/);
+    expect(withdrawn[0].reason).toContain(`RLUSD withdrawn: its issuer ${RLUSD.issuer} is not on the testnet, which started again about 0.8 days ago (ledger 22326)`);
   });
 
   it('stays in from the window on: no reset explains it any more', () => {
@@ -34,7 +36,7 @@ describe('a missing issuer after a testnet reset', () => {
 
   it('names an account at the issuer\'s address that does not issue, in and after the window', () => {
     const fresh = judgeIssuers({ ledgerIndex: 119_980, missing: [notIssuing(RLUSD)] });
-    expect(fresh.withdrawn[0].reason).toMatch(/RLUSD withdrawn: its issuer rQhWct2f\w+ has an account on the testnet that does not issue \(no DefaultRipple\), which started again about 4\.5 days ago/);
+    expect(fresh.withdrawn[0].reason).toContain(`RLUSD withdrawn: its issuer ${RLUSD.issuer} has an account on the testnet that does not issue (no DefaultRipple), which started again about 4.5 days ago`);
     expect(fresh.withdrawn[0]).not.toHaveProperty('state');
     const late = judgeIssuers({ ledgerIndex: RESET_WINDOW_LEDGERS, missing: [notIssuing(RLUSD)] });
     expect(late.stillMissing[0].reason).toMatch(/does not issue \(no DefaultRipple\), about 7 days .* has it come back under another address\?/);

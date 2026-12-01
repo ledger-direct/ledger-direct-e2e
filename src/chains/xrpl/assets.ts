@@ -19,7 +19,7 @@ export interface IssuedAsset {
 }
 
 export const TESTNET_ISSUED: Readonly<Record<Exclude<Asset, 'XRP'>, IssuedAsset>> = {
-  RLUSD: { currency: '524C555344000000000000000000000000000000', issuer: 'rQhWct2fv4Vc4KRjRgMrxa8xPN9Zx9iLKV' },
+  RLUSD: { currency: '524C555344000000000000000000000000000000', issuer: 'rpcFL7MzZvGYFCihoUx9nrhhgAp4nSDdvG' },
   USDC: { currency: '5553444300000000000000000000000000000000', issuer: 'rHuGNhqTG32mfmAvWA8hUyWRLV3tCSwKQt' },
 };
 
