@@ -106,12 +106,14 @@ export async function ensureTreasury(minimums: Minimums, deps: EnsureDeps): Prom
   // The purchases spent XRP; bring it back above the minimum.
   if (bought) await topUpXrp();
 
-  if (shortfalls(minimums, state).length > 0) throw belowMinimums(minimums, state);
+  if (shortfalls(minimums, state).length > 0) throw belowMinimums(minimums, state, actions.filter((a) => a.startsWith('buy ')));
   return { before, after: state, actions };
 }
 
-function belowMinimums(minimums: Minimums, state: TreasuryState): Error {
-  return new Error(`treasury below its minimums after topping up: ${shortfalls(minimums, state).join(', ')}; a run would fail mid-way. Check the faucet and the DEX book (ld-e2e wallet book <asset>).`);
+/** `purchases`: what the DEX answered (`buy 10.00 RLUSD: tecKILLED`), so the log says why without a ledger lookup. */
+function belowMinimums(minimums: Minimums, state: TreasuryState, purchases: string[] = []): Error {
+  const tried = purchases.length > 0 ? ` (${purchases.join('; ')})` : '';
+  return new Error(`treasury below its minimums after topping up: ${shortfalls(minimums, state).join(', ')}${tried}; a run would fail mid-way. Check the faucet and the DEX book (ld-e2e wallet book <asset>).`);
 }
 
 /**

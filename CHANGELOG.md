@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- After a testnet reset a stablecoin whose issuer is not back is withdrawn from `wallet ensure` and
+  from a run, with a warning (a GitHub annotation in Actions), while the network is younger than seven
+  days of ledgers; the cases that need it are skipped and the report lists it. Later a missing issuer
+  fails the run (#73).
+- An issuer counts as back only when it issues: an account at its address without DefaultRipple is
+  treated as missing. Before, an address that somebody had merely sent the reserve to ended the
+  exception, and `wallet ensure` set a trust line to it and tried to buy on an empty book.
+- `wallet ensure` names what the DEX answered when a purchase leaves the treasury short
+  (`buy 10.00 RLUSD: tecKILLED`).
 - `ld-e2e record --asset XLM` films a purchase in XLM on Stellar, so far in Shopware, whose Stellar
   support is a preview. XLM pays on Stellar without `--chain`, as XAH pays on Xahau. A try stack still
   refuses Stellar, now in the MCP tool `shop_record_purchase` too; the README ("Recordings") says how
@@ -55,6 +64,12 @@
   path of at least `/`), whatever form the wallet named it in.
 - A waiting request is withdrawn when the wallet answers with a server error, not only when the
   harness gives up; a request refused at once is told to the caller who asked, and not again.
+- While the owner decides, the harness asks at most every five seconds, however short a `wait` the
+  wallet names (Rafiki: one second), and asks again up to three times when a continuation fails without
+  the request being over: a server error, a timeout, or `invalid_client`, which Rafiki answers whenever
+  one fetch of the client's key set fails. A wait that ends this way withdraws the request. Before, one
+  such answer ended the run and left the request in the owner's wallet (seen against the Interledger
+  test wallet on 24.11.).
 - MCP: `shop_place_order` takes `EUR`, `USD` and `DSUSD`, the assets an Interledger wallet may hold.
 - Shopware driver: the record of an incoming payment is read where its URL names a port.
 - PS-12 takes only a number or a decimal for `amount_requested`; `{ "value": null }` no longer passes.
