@@ -1,5 +1,6 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { Agent } from 'undici';
 import { afterEach, describe, expect, it } from 'vitest';
 import { DEFAULT_HTTP_TIMEOUT_MS, describeUrl, httpFetch, httpTimeoutMs } from '../src/http.js';
 
@@ -34,6 +35,27 @@ describe('httpFetch', () => {
     const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     const response = await httpFetch(`${base}/status`, {}, 200);
     await expect(response.json()).rejects.toThrow(new RegExp(`^GET ${base}/status got no answer within 200 ms$`));
+  });
+
+  it('sends a request with a dispatcher over it, with the same deadline', async () => {
+    const dispatcher = new Agent();
+    try {
+      // Answers with the content type and the body it was sent; `/silent` gets no answer.
+      server = createServer((req, res) => {
+        if (req.url === '/silent') return;
+        let body = '';
+        req.on('data', (chunk) => (body += chunk)).on('end', () => res.end(JSON.stringify({ type: req.headers['content-type'], body })));
+      });
+      await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
+      const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+      // A form body, as the Magento driver posts one.
+      const response = await httpFetch(`${base}/form`, { method: 'POST', body: new URLSearchParams({ id: '7', key: 'a b' }), dispatcher }, 1000);
+      expect(await response.json()).toEqual({ type: 'application/x-www-form-urlencoded;charset=UTF-8', body: 'id=7&key=a+b' });
+      await expect(httpFetch(`${base}/silent`, { dispatcher }, 200))
+        .rejects.toThrow(new RegExp(`^GET ${base}/silent got no answer within 200 ms$`));
+    } finally {
+      await dispatcher.destroy();
+    }
   });
 
   it('passes an answer through', async () => {
