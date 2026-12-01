@@ -1,3 +1,5 @@
+import { fetch as undiciFetch, type Dispatcher, type RequestInit as UndiciRequestInit } from 'undici';
+
 /** Default time one HTTP request (headers and body) may take; `LD_E2E_HTTP_TIMEOUT_MS` overrides it. */
 export const DEFAULT_HTTP_TIMEOUT_MS = 30_000;
 
@@ -9,6 +11,9 @@ export function httpTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
   return ms;
 }
 
+/** `fetch`'s options, and optionally the undici connections the request goes over. */
+export type HttpInit = RequestInit & { dispatcher?: Dispatcher };
+
 const BODY_READERS = ['text', 'json', 'arrayBuffer', 'blob', 'formData', 'bytes'] as const;
 
 /**
@@ -19,14 +24,22 @@ const BODY_READERS = ['text', 'json', 'arrayBuffer', 'blob', 'formData', 'bytes'
  * names method, host and a masked path: no query, and no segment that looks
  * like an identifier — WooCommerce carries the order key in the path, and the
  * message ends up in the report.
+ *
+ * A request with a `dispatcher` goes through the undici package's own `fetch`.
+ * Node's built-in `fetch` is another copy of undici, and a dispatcher works
+ * only with the `fetch` of the copy it comes from: undici 8 refuses the
+ * handlers the built-in one hands it.
  */
-export async function httpFetch(input: string | URL, init: RequestInit = {}, timeoutMs = httpTimeoutMs()): Promise<Response> {
+export async function httpFetch(input: string | URL, init: HttpInit = {}, timeoutMs = httpTimeoutMs()): Promise<Response> {
+  const { dispatcher, ...options } = init;
   const signal = init.signal ? AbortSignal.any([init.signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
   const translate = (error: unknown): unknown =>
     isTimeout(error) ? new Error(`${init.method ?? 'GET'} ${describeUrl(input)} got no answer within ${timeoutMs} ms`) : error;
   let response: Response;
   try {
-    response = await fetch(input, { ...init, signal });
+    response = dispatcher
+      ? ((await undiciFetch(input, { ...options, signal, dispatcher } as UndiciRequestInit)) as unknown as Response)
+      : await fetch(input, { ...options, signal });
   } catch (error) {
     throw translate(error);
   }

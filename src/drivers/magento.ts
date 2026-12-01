@@ -119,7 +119,7 @@ export class MagentoDriver implements Driver {
    * origin only; any other URL, directly or by redirect, has its certificate checked.
    */
   shopFetch(input: string | URL, init: RequestInit = {}): Promise<Response> {
-    return httpFetch(input, this.dispatcher ? ({ ...init, dispatcher: this.dispatcher } as RequestInit) : init);
+    return httpFetch(input, this.dispatcher ? { ...init, dispatcher: this.dispatcher } : init);
   }
 
   /**
