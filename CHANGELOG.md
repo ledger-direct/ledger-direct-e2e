@@ -3,9 +3,10 @@
 ## Unreleased
 
 - After a testnet reset a stablecoin whose issuer is not back is withdrawn from `wallet ensure` and
-  from a run, with a warning (a GitHub annotation in Actions), while the network is younger than seven
+  from a run, with a warning (a GitHub annotation in Actions), while the network is younger than sixty
   days of ledgers; the cases that need it are skipped and the report lists it. Later a missing issuer
-  fails the run (#73).
+  fails the run (#73). The window was seven days at first, which the reset of 2026-11-25 showed to be
+  too short: one issuer was not back when they ended.
 - An issuer counts as back only when it issues: an account at its address without DefaultRipple is
   treated as missing. Before, an address that somebody had merely sent the reserve to ended the
   exception, and `wallet ensure` set a trust line to it and tried to buy on an empty book.

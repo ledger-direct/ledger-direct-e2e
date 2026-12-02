@@ -20,8 +20,12 @@ import type { WithdrawnAsset } from '../chain.js';
  * account at the issuer's address without it counts as missing.
  */
 
-/** Seven days of testnet ledgers: about 3.24 s each (measured on 26.11.2026, ledgers 12 000 to 22 000). */
-export const RESET_WINDOW_LEDGERS = 186_000;
+/**
+ * Sixty days of testnet ledgers: about 3.24 s each (measured on 26.11.2026, ledgers 12 000 to 22 000).
+ * The first value was seven days; after the reset of 25.11.2026 one issuer was still missing when
+ * they ended.
+ */
+export const RESET_WINDOW_LEDGERS = 1_600_000;
 const SECONDS_PER_LEDGER = 3.24;
 /** lsfDefaultRipple of an AccountRoot. */
 const LSF_DEFAULT_RIPPLE = 0x00800000;

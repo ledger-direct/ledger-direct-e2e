@@ -12,7 +12,7 @@ const notIssuing = <T extends object>(asset: T) => ({ ...asset, state: 'not-issu
 
 /**
  * After a testnet reset the stablecoin issuers are gone until Ripple and Circle create them
- * again. Within seven days of ledgers a missing issuer withdraws its asset with a warning;
+ * again. Within sixty days of ledgers a missing issuer withdraws its asset with a warning;
  * later it stays in, so the run fails and somebody checks for a new address.
  */
 describe('a missing issuer after a testnet reset', () => {
@@ -24,7 +24,7 @@ describe('a missing issuer after a testnet reset', () => {
   });
 
   it('stays in from the window on: no reset explains it any more', () => {
-    for (const ledgerIndex of [RESET_WINDOW_LEDGERS, RESET_WINDOW_LEDGERS + 1, 2_000_000]) {
+    for (const ledgerIndex of [RESET_WINDOW_LEDGERS, RESET_WINDOW_LEDGERS + 1, 20_000_000]) {
       const { withdrawn, stillMissing } = judgeIssuers({ ledgerIndex, missing: [absent(RLUSD)] });
       expect(withdrawn, String(ledgerIndex)).toEqual([]);
       expect(stillMissing[0].reason).toMatch(/longer than a reset explains; has it come back under another address\?/);
@@ -37,15 +37,15 @@ describe('a missing issuer after a testnet reset', () => {
     expect(fresh.withdrawn[0].reason).toMatch(/RLUSD withdrawn: its issuer rQhWct2f\w+ has an account on the testnet that does not issue \(no DefaultRipple\), which started again about 4\.5 days ago/);
     expect(fresh.withdrawn[0]).not.toHaveProperty('state');
     const late = judgeIssuers({ ledgerIndex: RESET_WINDOW_LEDGERS, missing: [notIssuing(RLUSD)] });
-    expect(late.stillMissing[0].reason).toMatch(/does not issue \(no DefaultRipple\), about 7 days .* has it come back under another address\?/);
+    expect(late.stillMissing[0].reason).toMatch(/does not issue \(no DefaultRipple\), about 60 days .* has it come back under another address\?/);
   });
 
   it('withdraws nothing when every issuer is there, however young the network', () => {
     expect(judgeIssuers({ ledgerIndex: 10, missing: [] })).toEqual({ withdrawn: [], stillMissing: [] });
   });
 
-  it('reads the window as about seven days of testnet ledgers', () => {
-    expect(daysSinceReset(RESET_WINDOW_LEDGERS)).toBe(7);
+  it('reads the window as about sixty days of testnet ledgers', () => {
+    expect(daysSinceReset(RESET_WINDOW_LEDGERS)).toBe(60);
     expect(daysSinceReset(26_667)).toBe(1);
   });
 });
