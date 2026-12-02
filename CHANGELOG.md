@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- RLUSD on the XRPL testnet comes from the issuer Ripple uses since the testnet reset of 2026-11-25,
+  `rpcFL7MzZvGYFCihoUx9nrhhgAp4nSDdvG`, the address the core's registry names after 0.13.0. The old
+  address became an account again that issues nothing, so RLUSD was withdrawn from every run. The shop
+  under test has to bundle a core that names the same issuer. With an older core PS-15 fails: the run's
+  receiving account has its trust line to the new issuer, the shop looks for one to the old address
+  and does not offer RLUSD.
 - After a testnet reset a stablecoin whose issuer is not back is withdrawn from `wallet ensure` and
   from a run, with a warning (a GitHub annotation in Actions), while the network is younger than seven
   days of ledgers; the cases that need it are skipped and the report lists it. Later a missing issuer
