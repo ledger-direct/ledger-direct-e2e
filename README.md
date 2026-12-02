@@ -337,7 +337,7 @@ tecKILLED` is an empty book) otherwise. The e2e workflows run it before the case
 fails there and not with `tecUNFUNDED_PAYMENT` in the middle of a run.
 
 **After a testnet reset.** A reset deletes the stablecoin issuers until Ripple and Circle create them
-again. While the network is younger than seven days of ledgers (validated ledger index below 186 000),
+again. While the network is younger than sixty days of ledgers (validated ledger index below 1 600 000),
 `wallet ensure` and every run do without an asset whose issuer is not back, with a warning that is a
 GitHub annotation in Actions; the cases that need it are skipped. Later a missing issuer fails the run:
 it may have come back under another address, which goes into the core's registry and
