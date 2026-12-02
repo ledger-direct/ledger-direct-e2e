@@ -459,6 +459,42 @@ brings. Only `record` loads them: `run`, `pay`, the MCP server and the CI runs w
 The films and stills show the shop and testnet data only: addresses, tags and hashes, no seed, no
 terminal. `recording.json` leaves out the page URL, because it carries the order's key. It names the colour scheme (`colorScheme`).
 
+## SEP-7 test codes for wallets
+
+`sep7 codes` writes a set of `web+stellar:pay` QR codes on the Stellar testnet, one per case a
+wallet has to handle when it scans a payment request (stellar/freighter-mobile#709): references
+in the form the core's `Stellar\PaymentUri` builds (XLM, USDC), a token the payer does not hold
+(EURC, and LDTEST from an issuer of our own), too high an amount, a destination that requires a
+memo (SEP-29) with and without one, a code for the public network, no amount, a text memo and a
+`msg`.
+
+```
+set -a; source ~/.config/ledger-direct/testnet.env; set +a
+node dist/cli.js --chain STELLAR sep7 codes [--counter-check] [--out out/sep7] [--no-png]
+```
+
+- **Accounts.** Three accounts of their own, never a shop's: `LEDGERDIRECT_TESTNET_STELLAR_SEP7_MERCHANT`,
+  `…_SEP7_MEMOREQ` and `…_SEP7_ISSUER` (`_SEED` / `_ADDRESS`). A missing one is created and its seed
+  appended to the wallet file (`--wallet-file`, mode 0600), never printed; load the file again
+  afterwards. Every run puts the state back: Friendbot reopens the same address after a reset of the
+  Stellar testnet, trust lines (USDC, EURC, LDTEST) and the `config.memo_required` entry follow.
+- **Checks.** Each code's state is read from Horizon before it is written: accounts, trust lines, the
+  SEP-29 entry, the stablecoins under the issuers of the core registry, and for T4 that the
+  destination does not exist on the public network (its Horizon answers 404). A code whose state does
+  not hold is withheld and listed as such. The USDC and EURC issuers are copied from the core's
+  `StablecoinRegistry`; with a core checkout (`LD_E2E_CORE_DIR`) the run and the tests compare them,
+  and a difference stops the run.
+- **Counter-check.** With `--counter-check` the Stellar treasury pays T0, T0b, T3b, T5, T6 and T7
+  once, from the URI as a wallet would read it, and Horizon shows whether asset, amount, memo and memo
+  type arrived as coded. Error cases are never paid. T0b needs testnet USDC on the treasury (Circle's
+  faucet); without it the check is skipped and says so. The payments go through the spend guard.
+- **Output** in `out/sep7/`: a PNG per code (ID, case, expected behaviour, URI; Chrome through
+  puppeteer-core as for `record`), `overview.png` with all of them, the bare QR codes as SVG,
+  `SEP7-Testcodes.md` and `sep7-testcodes.json` with URIs, addresses, checks and transaction hashes.
+
+The codes are valid until the next reset of the Stellar testnet. After a reset, run the command
+again: same addresses, same codes.
+
 ## The shop's own account
 
 A run configures a fresh throwaway account as the shop's receiving account; nothing else is

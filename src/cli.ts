@@ -21,6 +21,8 @@ import { mergeIntoBody, readPrBody, writePrBody } from './report/pr.js';
 import { markdown, writeReport } from './report/report.js';
 import { resolveCaseIds, runCases } from './runner/run.js';
 import { HARNESS_VERSION } from './version.js';
+import { DEFAULT_WALLET_FILE } from './sep7/accounts.js';
+import { sep7CodesCommand, sep7Summary } from './sep7/command.js';
 import { RECORD_ASSETS, RECORD_BUYERS, RECORD_COLOR_SCHEMES, RECORD_DEFAULTS, defaultOutDir, parseAsset, parseBuyer, parseColorScheme, parseSize, parseStart, recordChain, assertTryChain } from './record/options.js';
 
 const program = new Command();
@@ -423,6 +425,20 @@ shop
     const config = { chain: ledger.chain, destinationAccount: account, network: 'testnet' as const, assets: ledger.assets().map((a) => a.code), quoteExpirySeconds: Number.parseInt(opts.quoteExpiry, 10) };
     await driver.configure(config);
     out({ target: opts.target, ...config }, () => `${opts.target}: receiving account ${account}, ${config.assets.join('/')} on, quote ${config.quoteExpirySeconds} s`);
+  });
+
+const sep7 = program.command('sep7').description('SEP-7 test codes for wallets on the Stellar testnet (stellar/freighter-mobile#709)');
+sep7
+  .command('codes')
+  .description('set up the three SEP-7 accounts, check their state on Horizon and write the codes as PNGs, Markdown and JSON')
+  .option('--out <dir>', 'output folder', 'out/sep7')
+  .option('--wallet-file <path>', 'where a missing account seed is appended (never printed)', DEFAULT_WALLET_FILE)
+  .option('--no-png', 'skip the PNGs (they need Chrome through puppeteer-core)')
+  .option('--counter-check', 'pay T0, T0b, T3b, T5, T6 and T7 once from the treasury and check what arrived', false)
+  .action(async (opts: { out: string; walletFile: string; png: boolean; counterCheck: boolean }) => {
+    if (chain() !== 'STELLAR') throw new Error('sep7 codes are Stellar requests: run it with --chain STELLAR');
+    const result = await sep7CodesCommand({ outDir: opts.out, walletFile: opts.walletFile, png: opts.png, counterCheck: opts.counterCheck });
+    out(result.report, () => sep7Summary(result, opts.walletFile));
   });
 
 const reportCmd = program.command('report').description('turn a report into evidence where it belongs');
