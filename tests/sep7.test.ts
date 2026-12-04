@@ -227,7 +227,7 @@ describe('the report', () => {
     });
     const md = reportMarkdown(report);
     expect(md).toContain(`https://stellar.expert/explorer/testnet/account/${accounts.merchant}`);
-    expect(md).toContain('| T0 | Reference: a LedgerDirect payment page today |');
+    expect(md).toContain('| T0 | Reference: payment request with a memo ID |');
     expect(md).toContain('passed: arrived as coded ([tx](https://stellar.expert/explorer/testnet/tx/abc))');
     expect(md).toContain('- **T4**: mainnet Horizon answered 200');
     expect(md).not.toMatch(/\bS[A-Z2-7]{55}\b/);
