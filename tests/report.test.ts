@@ -26,6 +26,45 @@ Things.
 
 Keep me.`;
 
+describe('mergeIntoBody and the refund cases', () => {
+  const refundReport: Report = {
+    ...report,
+    results: [
+      { id: 'RF-01', title: 'A whole payment goes back', target: 'shopware', outcome: 'pass', startedAt: '2026-12-06T09:00:00.000Z', durationMs: 20000, states: [],
+        evidence: [{ kind: 'order', text: 'order 10042 (#abc), page shows 0.5 XRP to rRecv tag 7, state waiting' }, { kind: 'tx', text: 'merchant sent', hash: 'FEEDFACE01234567', explorer: 'https://testnet.xrpl.org/transactions/FEEDFACE01234567' }] },
+      { id: 'RF-13', title: 'Paid after cancelling', target: 'shopware', outcome: 'skip', reason: 'not automated yet', startedAt: '2026-12-06T09:01:00.000Z', durationMs: 0, states: [], evidence: [] },
+    ],
+  };
+  const refundBody = `## Manual end-to-end tests
+
+- [ ] RF-01 A whole payment goes back — refund everything to the sender
+- [ ] RF-13 Paid after cancelling
+- [ ] RF-02 with a second partial refund the same day (a check of its own)
+- [ ] PS-05 Settled
+`;
+
+  it('fills a refund case\'s placeholder like a payment case\'s', () => {
+    const merged = mergeIntoBody(refundBody, refundReport);
+
+    expect(merged.replaced).toEqual(['RF-01']);
+    expect(merged.body).toMatch(/- \[x\] RF-01 A whole payment goes back — order 10042; tx \[`FEEDFACE…`\]/);
+    expect(merged.body).not.toContain('refund everything to the sender');
+  });
+
+  it('removes the placeholder of a skipped refund case and keeps the lines that are not its own', () => {
+    const merged = mergeIntoBody(refundBody, refundReport);
+
+    expect(merged.body).not.toContain('RF-13');
+    expect(merged.body).toContain('- [ ] RF-02 with a second partial refund the same day (a check of its own)');
+    expect(merged.body).toContain('- [ ] PS-05 Settled');
+  });
+
+  it('is idempotent for refund rows too', () => {
+    const once = mergeIntoBody(refundBody, refundReport).body;
+    expect(mergeIntoBody(once, refundReport).body).toBe(once);
+  });
+});
+
 describe('mergeIntoBody', () => {
   it('ticks passed cases, keeps failed ones open, leaves other lines alone', () => {
     const merged = mergeIntoBody(body, report);

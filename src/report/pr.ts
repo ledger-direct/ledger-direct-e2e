@@ -1,11 +1,14 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { findCase } from '../cases/catalogue.js';
+import { CASE_ID_PATTERN, findCase } from '../cases/catalogue.js';
 import { markdownLines, type Report } from './report.js';
 
 const run = promisify(execFile);
 
 const SECTION = /^##+\s+manual end-to-end tests\s*$/im;
+
+/** A checklist line that starts with a case id of any of the catalogue's groups: `- [ ] PS-05 …`, `- [x] RF-13 …`. */
+const CHECKLIST_LINE = new RegExp(`^\\s*-\\s*\\[[ xX]\\]\\s*(${CASE_ID_PATTERN})\\b`);
 
 /**
  * Writes results into a pull request's "Manual end-to-end tests" section.
@@ -34,7 +37,7 @@ export function mergeIntoBody(body: string, report: Report): { body: string; rep
   const headerLines = body.slice(0, sectionStart).split('\n').length - 1;
   const out = body.split('\n').flatMap((line, index) => {
     if (index < headerLines) return [line];
-    const m = line.match(/^\s*-\s*\[[ xX]\]\s*(PS-\d{2})\b/);
+    const m = line.match(CHECKLIST_LINE);
     if (!m) return [line];
     const id = m[1].toUpperCase();
     const ours = isHarnessLine(line.slice(m[0].length), id);

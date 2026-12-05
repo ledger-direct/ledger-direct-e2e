@@ -2,9 +2,10 @@
 import { readFile } from 'node:fs/promises';
 import { Command } from 'commander';
 import { Wallet } from 'xrpl';
-import { CASES, findCase } from './cases/catalogue.js';
+import { CASES, findCase, groupOf } from './cases/catalogue.js';
 import type { ChainId } from './chains/chain.js';
 import { CHAINS, isAccountOf, isChain, ledgerFor, treasurySeedVariable } from './chains/index.js';
+import { useRefundBudget } from './chains/spend.js';
 import { TESTNET_ISSUED, assetFromCurrency, isAsset } from './chains/xrpl/assets.js';
 import { withClient } from './chains/xrpl/client.js';
 import { bookOffers, buy } from './chains/xrpl/dex.js';
@@ -256,7 +257,7 @@ program
     }
   });
 
-const cases = program.command('cases').description('the PS-01…PS-15 catalogue');
+const cases = program.command('cases').description('the case catalogue: payment status (PS) and refunds (RF)');
 cases
   .command('list')
   .action(() => out(CASES, () => CASES.map((c) => `${c.id}  ${c.title}${c.nightlyOnly ? '  (nightly only)' : ''}${c.targets ? `  (${c.targets.join(', ')} only)` : ''}`).join('\n')));
@@ -298,7 +299,7 @@ program
   .option('--compose-files <files>', 'WooCommerce: comma-separated compose files to pass with -f (LD_E2E_WOOCOMMERCE_COMPOSE_FILES)')
   .option('--access-key <key>', 'Shopware: sales channel access key (LD_E2E_SHOPWARE_ACCESS_KEY)')
   .option('--container <name>', 'Shopware: docker container for the scheduled task (LD_E2E_SHOPWARE_CONTAINER)')
-  .option('--cases <ids>', 'comma-separated case IDs, "automated" (every runner but the nightly-only cases), "testnet" (every runner but the long waits: automated plus PS-04), "nightly" (every runner), or "all" (the catalogue)', 'automated')
+  .option('--cases <ids>', 'comma-separated case IDs, or a set of the payment cases: "automated" (every runner but the nightly-only cases), "testnet" (every runner but the long waits: automated plus PS-04), "nightly" (every runner); "refund" (the refund cases, under LD_E2E_REFUND_RUN_BUDGET where set); or "all" (the catalogue)', 'automated')
   .option('--receiving-account <address>', 'reuse an account instead of creating a fresh one (debugging); on Interledger the shop\'s wallet address, when LD_E2E_<TARGET>_INTERLEDGER_SHOP_ACCOUNT does not name it')
   .option('--keep-account', "leave the run's receiving account configured; by default the shop goes back to its own (LD_E2E_<TARGET>_SHOP_ACCOUNT or the wallet file's LEDGERDIRECT_TESTNET_<TARGET>_SHOP_ADDRESS)", false)
   .option('--timeout <seconds>', 'per-case wait for a state', '240')
@@ -313,11 +314,14 @@ program
       accessKey: opts.accessKey,
       container: opts.container,
     });
+    const caseIds = resolveCaseIds(opts.cases);
+    // Before the ledger is made: a run with refund cases is charged to the refund budget, where one is set.
+    if (caseIds.some((id) => groupOf(id) === 'RF')) useRefundBudget();
     const report = await runCases({
       driver,
       ledger: ledgerFor(chain()),
       baseUrl,
-      caseIds: resolveCaseIds(opts.cases),
+      caseIds,
       receivingAccount: opts.receivingAccount,
       keepAccount: opts.keepAccount,
       restoreAccount: opts.try && !opts.keepAccount ? await tryAccountOrFail(opts.target, { composeDir: opts.composeDir, composeFiles: opts.composeFiles?.split(',').map((f) => f.trim()).filter(Boolean), container: opts.container }) : undefined,

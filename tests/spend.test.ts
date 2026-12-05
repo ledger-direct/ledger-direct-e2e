@@ -3,7 +3,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Ledger, PaymentRequest, PaymentResult } from '../src/chains/chain.js';
 import { ledgerFor } from '../src/chains/index.js';
-import { resetSpendGuard, SpendGuard, SpendLimitError, parseBudget } from '../src/chains/spend.js';
+import { GuardedLedger, resetSpendGuard, SpendGuard, SpendLimitError, parseBudget, spendGuard, useRefundBudget } from '../src/chains/spend.js';
 import type { Driver, PaymentPageView } from '../src/drivers/driver.js';
 import { createServer } from '../src/mcp.js';
 import { CaseContext } from '../src/runner/context.js';
@@ -29,7 +29,7 @@ vi.mock('../src/chains/xrpl/ledger.js', () => ({
   },
 }));
 
-const VARS = ['LD_E2E_MAX_PAYMENT', 'LD_E2E_RUN_BUDGET', 'LEDGERDIRECT_TESTNET_XRPL_TREASURY_SEED'];
+const VARS = ['LD_E2E_MAX_PAYMENT', 'LD_E2E_RUN_BUDGET', 'LD_E2E_REFUND_RUN_BUDGET', 'LEDGERDIRECT_TESTNET_XRPL_TREASURY_SEED'];
 
 beforeEach(() => {
   signed.length = 0;
@@ -80,6 +80,89 @@ describe('SpendGuard', () => {
     expect(() => parseBudget('XRP')).toThrow(SpendLimitError);
     expect(() => parseBudget('XRP=lots')).toThrow(SpendLimitError);
     expect(() => SpendGuard.fromEnv({ LD_E2E_MAX_PAYMENT: '-1' })).toThrow(SpendLimitError);
+  });
+});
+
+/**
+ * A refund case pays twice, the customer and then the merchant. Its run gets a budget of
+ * its own, so that neither a payment run's budget has to be widened for it nor a refund run
+ * gets by on room nobody gave it.
+ */
+describe('the budget of a refund run', () => {
+  it('is LD_E2E_REFUND_RUN_BUDGET where that is set, and the refusal names it', () => {
+    process.env.LD_E2E_RUN_BUDGET = 'XRP=1';
+    process.env.LD_E2E_REFUND_RUN_BUDGET = 'XRP=3';
+
+    useRefundBudget();
+    const guard = spendGuard();
+    guard.charge('XRP', '1.5');
+    guard.charge('XRP', '1.5');
+
+    expect(() => guard.charge('XRP', '0.1')).toThrow(/spent 3 of its 3 XRP \(LD_E2E_REFUND_RUN_BUDGET\)/);
+    expect(guard.summary().budget).toEqual({ XRP: '3' });
+  });
+
+  it('is the run\'s budget where no refund budget is set', () => {
+    process.env.LD_E2E_RUN_BUDGET = 'XRP=1';
+
+    useRefundBudget();
+
+    expect(() => spendGuard().charge('XRP', '1.5')).toThrow(/\(LD_E2E_RUN_BUDGET\)/);
+  });
+
+  it('leaves a run that was not put under it on the run\'s budget', () => {
+    process.env.LD_E2E_RUN_BUDGET = 'XRP=1';
+    process.env.LD_E2E_REFUND_RUN_BUDGET = 'XRP=3';
+
+    expect(() => spendGuard().charge('XRP', '1.5')).toThrow(/\(LD_E2E_RUN_BUDGET\)/);
+  });
+
+  it('gives an asset it does not name nothing, like the run\'s budget', () => {
+    process.env.LD_E2E_REFUND_RUN_BUDGET = 'XRP=3';
+
+    useRefundBudget();
+
+    expect(() => spendGuard().charge('RLUSD', '0.01')).toThrow(/LD_E2E_REFUND_RUN_BUDGET names no budget for RLUSD/);
+  });
+
+  it('is refused once payments were booked: a guard in use is not swapped for an empty one', () => {
+    process.env.LD_E2E_REFUND_RUN_BUDGET = 'XRP=3';
+    spendGuard().charge('XRP', '1');
+
+    expect(() => useRefundBudget()).toThrow(/already in use/);
+    expect(spendGuard().summary().spent).toEqual({ XRP: '1' });
+  });
+
+  it('rejects a refund budget it cannot read, naming the variable', () => {
+    process.env.LD_E2E_REFUND_RUN_BUDGET = 'XRP=lots';
+
+    expect(() => useRefundBudget()).toThrow(/LD_E2E_REFUND_RUN_BUDGET XRP/);
+  });
+});
+
+describe('what the guard lets through uncharged', () => {
+  it('hands the account changes of the refund cases to the inner ledger, where it has them', async () => {
+    const asked: string[] = [];
+    const inner = {
+      chain: 'XRPL',
+      nativeAsset: 'XRP',
+      requireDestinationTag: async (seed: string) => { asked.push(`tag ${seed}`); return { hash: 'H1', result: 'tesSUCCESS', explorer: 'e' }; },
+      removeTrustline: async (seed: string, asset: string) => { asked.push(`line ${seed} ${asset}`); return { hash: 'H2', result: 'tesSUCCESS', explorer: 'e' }; },
+    } as unknown as Ledger;
+    const guard = new SpendGuard('50', parseBudget('XRP=1'));
+    const guarded = new GuardedLedger(inner, guard);
+
+    expect((await guarded.requireDestinationTag!('s')).hash).toBe('H1');
+    expect((await guarded.removeTrustline!('s', 'RLUSD')).hash).toBe('H2');
+    expect(asked).toEqual(['tag s', 'line s RLUSD']);
+    expect(guard.summary().spent).toEqual({});
+  });
+
+  it('does not invent them for a chain without', () => {
+    const guarded = new GuardedLedger({ chain: 'STELLAR', nativeAsset: 'XLM' } as unknown as Ledger, new SpendGuard('50'));
+
+    expect(guarded.requireDestinationTag).toBeUndefined();
+    expect(guarded.removeTrustline).toBeUndefined();
   });
 });
 

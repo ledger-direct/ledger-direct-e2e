@@ -29,10 +29,12 @@ describe('redact', () => {
 });
 
 describe('catalogue', () => {
-  it('carries the case IDs of the core catalogue, plus the one platform case', () => {
+  it('carries the case IDs of the core catalogues, plus the one platform case', () => {
     const core = Array.from({ length: 11 }, (_, i) => `PS-${String(i + 1).padStart(2, '0')}`);
+    // The refund catalogue (core docs/manual-tests/refund.md), RF-01 to RF-22 without a gap.
+    const refund = Array.from({ length: 22 }, (_, i) => `RF-${String(i + 1).padStart(2, '0')}`);
     // PS-13…15: the receiving account (core 0.12), after the platform case in numbering.
-    expect(CASES.map((c) => c.id)).toEqual([...core, 'PS-12', 'PS-13', 'PS-14', 'PS-15']);
+    expect(CASES.map((c) => c.id)).toEqual([...core, 'PS-12', 'PS-13', 'PS-14', 'PS-15', ...refund]);
     // PS-12 is Shopware's Store API, not in the core catalogue: the only case that names its platforms.
     expect(CASES.filter((c) => c.targets).map((c) => c.id)).toEqual(['PS-12']);
   });

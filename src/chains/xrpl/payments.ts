@@ -13,7 +13,13 @@ export interface PaymentRequest {
   /** Send `amount` as the upper bound and let the ledger deliver what a path allows (PS-03 tooling). */
   partial?: boolean;
   deliverMin?: string;
+  /** The payer's `SourceTag`: an unsigned 32-bit number. */
+  sourceTag?: number;
+  /** The payment's `InvoiceID`: 64 hex digits. */
+  invoiceId?: string;
 }
+
+const MAX_TAG = 0xffffffff;
 
 export interface PaymentResult {
   hash: string;
@@ -32,25 +38,7 @@ export interface PaymentResult {
  */
 export async function pay(client: Client, request: PaymentRequest, profile: XrplProfile = XRPL): Promise<PaymentResult> {
   const wallet = walletFromSeed(request.seed);
-  const ledgerAmount = (value: string): string | { currency: string; issuer: string; value: string } => {
-    if (request.asset === profile.nativeAsset) return xrpToDrops(value);
-    const issued = profile.issued[request.asset];
-    if (!issued) throw new Error(`${profile.chain}: unknown asset ${request.asset}`);
-    return { ...issued, value };
-  };
-  const amount = ledgerAmount(request.amount);
-
-  const tx: Payment = {
-    TransactionType: 'Payment',
-    Account: wallet.classicAddress,
-    Destination: request.to,
-    Amount: amount,
-  };
-  if (request.destinationTag !== undefined) tx.DestinationTag = request.destinationTag;
-  if (request.partial) {
-    tx.Flags = PaymentFlags.tfPartialPayment;
-    if (request.deliverMin !== undefined) tx.DeliverMin = ledgerAmount(request.deliverMin);
-  }
+  const tx = paymentTransaction(request, wallet.classicAddress, profile);
 
   const response = await submitWithRetry(client, wallet, tx);
   const meta = response.result.meta;
@@ -68,6 +56,44 @@ export async function pay(client: Client, request: PaymentRequest, profile: Xrpl
     from: wallet.classicAddress,
     ledgerIndex: typeof response.result.ledger_index === 'number' ? response.result.ledger_index : undefined,
   };
+}
+
+/**
+ * The payment as it is signed, built without the network: what a request asks for is what
+ * the transaction says, field by field, or the request is refused. A tag that is no
+ * unsigned 32-bit number and an invoice id that is not 64 hex digits are refused here: the
+ * ledger would refuse the first, and a wallet would never send the second.
+ */
+export function paymentTransaction(request: Omit<PaymentRequest, 'seed'>, account: string, profile: XrplProfile = XRPL): Payment {
+  const ledgerAmount = (value: string): string | { currency: string; issuer: string; value: string } => {
+    if (request.asset === profile.nativeAsset) return xrpToDrops(value);
+    const issued = profile.issued[request.asset];
+    if (!issued) throw new Error(`${profile.chain}: unknown asset ${request.asset}`);
+    return { ...issued, value };
+  };
+
+  const tx: Payment = {
+    TransactionType: 'Payment',
+    Account: account,
+    Destination: request.to,
+    Amount: ledgerAmount(request.amount),
+  };
+  if (request.destinationTag !== undefined) tx.DestinationTag = tag(request.destinationTag, 'destination tag');
+  if (request.sourceTag !== undefined) tx.SourceTag = tag(request.sourceTag, 'source tag');
+  if (request.invoiceId !== undefined) {
+    if (!/^[0-9A-Fa-f]{64}$/.test(request.invoiceId)) throw new Error(`${profile.chain}: an InvoiceID is 64 hex digits`);
+    tx.InvoiceID = request.invoiceId.toUpperCase();
+  }
+  if (request.partial) {
+    tx.Flags = PaymentFlags.tfPartialPayment;
+    if (request.deliverMin !== undefined) tx.DeliverMin = ledgerAmount(request.deliverMin);
+  }
+  return tx;
+}
+
+function tag(value: number, name: string): number {
+  if (!Number.isInteger(value) || value < 0 || value > MAX_TAG) throw new Error(`a ${name} is a whole number from 0 to ${MAX_TAG}`);
+  return value;
 }
 
 function describeDelivered(delivered: unknown, nativeAsset: string): string | null {
