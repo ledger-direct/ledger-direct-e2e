@@ -56,7 +56,7 @@ export function sep7Codes(accounts: Sep7Accounts): Sep7Code[] {
   const codes: Array<Omit<Sep7Code, 'uri'>> = [
     {
       id: 'T0',
-      title: 'Reference: a LedgerDirect payment page today',
+      title: 'Reference: payment request with a memo ID',
       content: 'XLM to the merchant, memo with MEMO_ID',
       expected: 'Send screen prefilled; memo and memo type locked',
       request: { destination: merchant, amount: '1', memo: '10001', memoType: 'MEMO_ID', ...testnet },

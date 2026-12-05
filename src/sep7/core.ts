@@ -40,7 +40,7 @@ export async function checkRegistry(dir = coreDir()): Promise<RegistryCheck> {
     .filter((asset) => core[asset.code] !== asset.issuer)
     .map((asset) => `${asset.code}: harness ${asset.issuer}, core ${core[asset.code] ?? 'missing'}`);
   return differences.length === 0
-    ? { status: 'matches', detail: `USDC and EURC testnet issuers equal ${file}` }
+    ? { status: 'matches', detail: "USDC and EURC testnet issuers equal the core's src/Stellar/StablecoinRegistry.php" }
     : { status: 'differs', detail: differences.join('; ') };
 }
 
