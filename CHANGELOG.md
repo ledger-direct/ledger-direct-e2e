@@ -9,7 +9,8 @@
   The driver creates, reads, cancels and completes refunds over the plugin's admin routes as a user;
   the harness reads each refund's payment request and pays exactly that from the receiving account. A
   request that is not test money is refused: another network than the chain's testnet, no reference, a
-  parameter the harness does not know. Needs a plugin with the refund routes and the booking (the
+  parameter the harness does not know; so is one a wallet could not pay as written, in another asset
+  than the refund's record names, or to another account than the run's own customer. Needs a plugin with the refund routes and the booking (the
   cases are skipped on one without the routes).
 - `report pr` fills and removes checklist lines inside the "Manual end-to-end tests" section only. A
   line of a later section that starts with a case ID was replaced too, and removed for a skipped case.

@@ -1,10 +1,10 @@
-import { halfOf, sameDecimal, sumDecimals } from '../amounts.js';
+import { amountValue, decimalUnits, halfOf, sameDecimal, sumDecimals } from '../amounts.js';
 import type { PaymentResult } from '../chains/chain.js';
 import type { Driver, PaymentPageView, PlacedOrder, ReceivedPaymentView, RefundAnswer, RefundAsk, RefundView } from '../drivers/driver.js';
 import { readPlatformState } from '../drivers/platform.js';
 import type { CaseRunner } from './cases.js';
 import { CaseContext, type MerchantPayment, sleep } from './context.js';
-import { parseRefundRequest } from './refund-request.js';
+import { parseRefundRequest, refundAsset } from './refund-request.js';
 
 /**
  * The refund cases (core docs/manual-tests/refund.md), for a native asset.
@@ -85,12 +85,23 @@ async function create(ctx: CaseContext, order: PlacedOrder, ask: RefundAsk): Pro
   return refund;
 }
 
-/** The request of a refund that awaits execution, read as a wallet reads it. */
-function requestOf(ctx: CaseContext, refund: RefundView): MerchantPayment {
+/**
+ * The request of a refund that awaits execution, read as a wallet reads it, and the one
+ * place a case gets something to sign for a refund.
+ *
+ * `payTo` is the account the case expects the money to go to: the run's own customer, who
+ * paid the order, unless the case names another (a destination the merchant entered). The
+ * shop's record and its request agreeing with each other is not enough: what is signed here
+ * is the treasury's test money, and it goes to an account this run knows or nowhere.
+ */
+export function requestOf(ctx: CaseContext, refund: RefundView, payTo: string = ctx.customerAccount): MerchantPayment {
   if (refund.paymentUri === null) throw new Error(`expectation failed: refund ${refund.id} has a payment request`);
   const request = parseRefundRequest(refund.paymentUri, ctx.ledger.chain);
   ctx.note(`payment request: ${refund.paymentUri}`);
+  ctx.expect(request.to === payTo, `the request pays the account this case expects, ${payTo === ctx.customerAccount ? 'the customer of this run' : payTo} (it names ${request.to})`);
   ctx.expect(refund.payingAccount === ctx.shop.destinationAccount, 'the refund is to be paid from the shop\'s receiving account');
+  const asset = refundAsset(refund.asset, ctx.ledger.chain);
+  ctx.expect(request.asset === asset, `the request is in the refund's asset (${request.asset} asked, the refund is in ${asset})`);
   ctx.expect(request.to === refund.destination && (request.identifier ?? null) === refund.destinationTag, 'the request names the refund\'s destination and tag');
   ctx.expect(request.amount === refund.amount && request.invoiceId === refund.reference, 'the request names the refund\'s exact amount and its reference as invoiceid');
   return request;
@@ -108,7 +119,7 @@ async function untilRefund(ctx: CaseContext, refundId: string, until: (refund: R
   throw new Error(`timed out waiting for ${label}; the refund is ${last.refund.status}, last look ${last.sync}, findings: ${last.refund.findings.map((f) => f.code).join(', ') || 'none'}`);
 }
 
-/** Pays the refund's request as the merchant and waits until the shop has found the payment. */
+/** Pays the refund's request as the merchant, to the customer of the run (requestOf), and waits until the shop has found the payment. */
 async function payAndWait(ctx: CaseContext, refund: RefundView): Promise<{ executed: RefundView; tx: PaymentResult }> {
   const tx = await ctx.payAsMerchant(requestOf(ctx, refund));
   const executed = await untilRefund(ctx, refund.id, (r) => r.status === 'executed', 'the refund to be executed');
@@ -265,7 +276,8 @@ export const REFUND_RUNNERS: Record<string, CaseRunner> = {
 
     const named = await shop(ctx).attachRefundHash(refund.id, tx.hash);
     if (!named.refund) throw new Error(`expectation failed: naming the transaction executes the refund (refused: ${describeRefusal(named)})`);
-    ctx.expect(named.refund.status === 'executed' && (named.refund.execution?.deviations ?? []).includes('after_cancel'), 'executed, with the deviation after_cancel');
+    ctx.expect(named.refund.status === 'executed' && named.refund.execution?.hash === tx.hash, 'executed by the transaction the merchant named');
+    ctx.expect(named.refund.execution?.matchedBy === 'attached' && (named.refund.execution?.deviations ?? []).includes('after_cancel'), 'matched by attached, with the deviation after_cancel');
     ctx.expect(named.refund.bookedAt !== null, 'the execution is booked');
   },
 
@@ -328,7 +340,9 @@ export const REFUND_RUNNERS: Record<string, CaseRunner> = {
     const { order, page } = await ctx.placeOrder(ctx.ledger.nativeAsset);
     const part = await ctx.pay(page, halfOf(page.amountDisplayed));
     const partial = await ctx.pollUntil(order, (s) => s.state === 'partial', 'partial', pace.orderPollMs);
-    const shortfall = typeof partial.shortfall === 'number' ? String(partial.shortfall) : String((partial.shortfall as { value: string } | null)?.value ?? '');
+    // Read now and paid at the end. Checked now too: without it the case cannot be played, and nothing is refunded for a case that cannot.
+    const shortfall = amountValue(partial.shortfall) ?? '';
+    ctx.expect((decimalUnits(shortfall) ?? 0n) > 0n, `the partial status names what is still to pay, a decimal above zero ("${shortfall}")`);
     ctx.note(`the page asked for the rest before the refund: ${shortfall} ${page.asset}`);
 
     await received(ctx, order, part.hash);
@@ -343,6 +357,8 @@ export const REFUND_RUNNERS: Record<string, CaseRunner> = {
     ctx.expect(status.redirect !== undefined, 'a page that is still open is sent away');
     ctx.expect((await platform(ctx, order)).paid === false, 'the order is not marked paid by itself');
     await received(ctx, order, late.hash, { refresh: true });
+    // The refresh is a look at the ledger, and a look is what settles an order: it must not settle this one.
+    ctx.expect((await platform(ctx, order)).paid === false, 'the order is still not marked paid once the shop has listed the late payment');
   },
 
   'RF-18': async (ctx) => {

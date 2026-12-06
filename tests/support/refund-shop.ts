@@ -1,6 +1,7 @@
 import { Wallet } from 'xrpl';
 import { decimalUnits, fromDecimalUnits } from '../../src/amounts.js';
 import type { Ledger, PaymentRequest, PaymentResult } from '../../src/chains/chain.js';
+import { TESTNET_ISSUED } from '../../src/chains/xrpl/assets.js';
 import type { Driver, PaymentPageView, PlacedOrder, ReceivedPaymentView, RefundAnswer, RefundAsk, RefundNotice, RefundPreviewView, RefundRecord, RefundView, ShopConfig, StatusPayload } from '../../src/drivers/driver.js';
 
 /**
@@ -12,16 +13,25 @@ import type { Driver, PaymentPageView, PlacedOrder, ReceivedPaymentView, RefundA
  *
  * Like the plugin, it never sends: it hands out a payment request and learns of a payment
  * only when it looks at the ledger (a status request, the scheduler).
+ *
+ * What is on the ledger and what the shop has stored are two lists. This shop looks at the
+ * receiving account for an order that still waits (its status, the scheduler) and on a
+ * refresh that is not throttled; for an order that is closed or held by a refund, a status
+ * request answers from what is stored. That is this model's rule, chosen so that a payment
+ * on such an order reaches the list only with a refresh; a plugin may look more often.
  */
 export type Fault =
   | 'no-booking' | 'books-again' | 'tag-zero' | 'mainnet-request' | 'no-reference' | 'no-hold' | 'paid-after-refund'
   | 'any-amount-executes' | 'no-duplicate-lock' | 'surplus-changes-state' | 'cancelled-executes' | 'scheduler-ignores-refunds'
   | 'no-paid-before' | 'wrong-asset-as-order-refund' | 'no-cap' | 'cancelled-order-not-refundable' | 'no-duplicate-finding'
-  | 'partial-shows-full' | 'lists-nothing';
+  | 'partial-shows-full' | 'lists-nothing'
+  | 'request-in-token' | 'partial-without-shortfall' | 'refresh-settles' | 'attach-wrong-hash' | 'attach-says-reference'
+  | 'refund-to-third';
 
 interface Incoming { hash: string; amount: string; asset: string; sender: string }
 interface Outgoing { hash: string; to: string; tag?: string; amount: string; asset: string; invoiceId?: string; used: boolean }
-interface Order { id: string; reference: string; secret: string; asset: string; requested: string; tag: string; state: string; payments: Incoming[] }
+/** `payments` is what the shop has stored, `onLedger` what arrived: the first follows the second with a look at the ledger. */
+interface Order { id: string; reference: string; secret: string; asset: string; requested: string; tag: string; state: string; payments: Incoming[]; onLedger: Incoming[] }
 interface Refund extends RefundRecord { orderId: string; sourceHash: string; assetCode: string }
 
 const OPEN = ['open', 'paid_partially'];
@@ -36,6 +46,8 @@ export class RefundShop {
   // Fresh random wallets only — never anything derived from a real seed.
   readonly merchant = Wallet.generate();
   readonly customer = Wallet.generate();
+  /** An account that is neither: where a shop with the fault `refund-to-third` sends a refund. */
+  readonly third = Wallet.generate().classicAddress;
   readonly faults = new Set<Fault>();
   /** Every payment the merchant's key signed, in order. */
   readonly signedByMerchant: PaymentRequest[] = [];
@@ -47,6 +59,8 @@ export class RefundShop {
   refreshes = 0;
   /** How often the list of received payments was asked for at all. */
   lists = 0;
+  /** How many refunds were created. */
+  created = 0;
 
   private readonly orders = new Map<string, Order>();
   private readonly refunds = new Map<string, Refund>();
@@ -67,23 +81,36 @@ export class RefundShop {
       nativeAsset: 'XRP',
       assets: () => [{ code: 'XRP', native: true }, { code: 'RLUSD', native: false, issuer: 'rIssuer' }],
       createFresh: async () => ({ address: this.merchant.classicAddress, seed: this.merchant.seed!, trustlines: {} }),
-      addressOf: (seed: string) => (seed === this.merchant.seed ? this.merchant.classicAddress : this.customer.classicAddress),
+      addressOf: (seed: string) => this.signer(seed).classicAddress,
       pay: async (request: PaymentRequest): Promise<PaymentResult> => {
+        const signer = this.signer(request.seed);
         const hash = this.hex(64);
-        if (request.seed === this.merchant.seed) {
+        if (signer === this.merchant) {
           this.signedByMerchant.push(request);
           this.outgoing.push({ hash, to: request.to, tag: request.identifier, amount: request.amount, asset: request.asset, invoiceId: request.invoiceId, used: false });
         } else {
           const order = [...this.orders.values()].find((o) => o.tag === request.identifier && request.to === this.merchant.classicAddress);
-          order?.payments.push({ hash, amount: request.amount, asset: request.asset, sender: this.customer.classicAddress });
+          order?.onLedger.push({ hash, amount: request.amount, asset: request.asset, sender: this.customer.classicAddress });
         }
-        return { hash, result: 'tesSUCCESS', validated: true, delivered: request.amount, explorer: `https://explorer.invalid/${hash}`, from: 'r' };
+        return { hash, result: 'tesSUCCESS', validated: true, delivered: request.amount, explorer: `https://explorer.invalid/${hash}`, from: signer.classicAddress };
       },
       close: async () => {},
     } as unknown as Ledger;
   }
 
+  /** The two keys of this world. Any other is a mistake in a case or a test, and nothing is paid with it. */
+  private signer(seed: string): Wallet {
+    if (seed === this.merchant.seed) return this.merchant;
+    if (seed === this.customer.seed) return this.customer;
+    throw new Error('fake ledger: a seed that is neither the merchant\'s nor the customer\'s');
+  }
+
   /* ---------- what the shop knows ---------- */
+
+  /** A look at the receiving account: what arrived for the order is stored. */
+  private sync(order: Order): void {
+    order.payments = [...order.onLedger];
+  }
 
   private order(placed: PlacedOrder): Order {
     const order = this.orders.get(placed.id);
@@ -106,16 +133,23 @@ export class RefundShop {
     return held.find((r) => r.status === 'awaiting_execution') ?? held[held.length - 1];
   }
 
-  /** What a look at the receiving account does to an order that still waits. */
+  /**
+   * The look at the receiving account for an order that still waits, and what it does to the
+   * order. A closed order and one a refund holds are not looked at and not settled.
+   */
   private settle(order: Order): void {
+    const breaksHold = this.faults.has('paid-after-refund');
     if (!OPEN.includes(order.state)) {
-      if (this.faults.has('paid-after-refund') && order.state.startsWith('refunded') && this.received(order) >= units(order.requested)) order.state = 'paid';
+      if (breaksHold && order.state.startsWith('refunded')) {
+        this.sync(order);
+        if (this.received(order) >= units(order.requested)) order.state = 'paid';
+      }
       return;
     }
+    if (this.holding(order) && !breaksHold) return;
+    this.sync(order);
     if (order.payments.length === 0) return;
-    const settles = this.received(order) >= units(order.requested);
-    if (settles && this.holding(order) && !this.faults.has('paid-after-refund')) return;
-    order.state = settles ? 'paid' : 'paid_partially';
+    order.state = this.received(order) >= units(order.requested) ? 'paid' : 'paid_partially';
   }
 
   /** What is claimed of a payment: delivered by executed refunds, asked for by open ones. */
@@ -170,7 +204,8 @@ export class RefundShop {
     const { orderId: _order, sourceHash: _source, assetCode: _asset, ...record } = refund;
     let paymentUri: string | null = null;
     if (refund.status === 'awaiting_execution') {
-      const query = [`to=${refund.destination}`, ...(this.faults.has('tag-zero') ? ['dt=0'] : []), `amount=${refund.amount}`, ...(this.faults.has('no-reference') ? [] : [`invoiceid=${refund.reference}`]), `network=${this.faults.has('mainnet-request') ? 'MAINNET' : 'TESTNET'}`];
+      const token = this.faults.has('request-in-token') ? [`currency=${TESTNET_ISSUED.RLUSD.currency}`, `issuer=${TESTNET_ISSUED.RLUSD.issuer}`] : [];
+      const query = [`to=${refund.destination}`, ...(this.faults.has('tag-zero') ? ['dt=0'] : []), `amount=${refund.amount}`, ...token, ...(this.faults.has('no-reference') ? [] : [`invoiceid=${refund.reference}`]), `network=${this.faults.has('mainnet-request') ? 'MAINNET' : 'TESTNET'}`];
       paymentUri = `https://xrplf.org//send?${query.join('&')}`;
     }
     return { ...structuredClone(record), paymentUri };
@@ -234,7 +269,7 @@ export class RefundShop {
       configure: async () => {},
       placeOrder: async (asset: string): Promise<PlacedOrder> => {
         const id = shop.hex(32).toLowerCase();
-        const order: Order = { id, reference: `1${shop.counter}`, secret: 'the-code', asset, requested: asset === 'XRP' ? '0.8' : '1.00', tag: String(1000 + shop.counter), state: 'open', payments: [] };
+        const order: Order = { id, reference: `1${shop.counter}`, secret: 'the-code', asset, requested: asset === 'XRP' ? '0.8' : '1.00', tag: String(1000 + shop.counter), state: 'open', payments: [], onLedger: [] };
         shop.orders.set(id, order);
         return { id, reference: order.reference, secret: order.secret };
       },
@@ -262,7 +297,7 @@ export class RefundShop {
           ...base,
           state,
           amount_paid: received > 0n ? Number(text(received)) : wrong ? Number(order.payments[0].amount) : null,
-          shortfall: state === 'settled' || state === 'waiting' ? null : Number(text(units(order.requested) - received)),
+          shortfall: state === 'settled' || state === 'waiting' || shop.faults.has('partial-without-shortfall') ? null : Number(text(units(order.requested) - received)),
           ...(closed ? { redirect: 'http://shop.invalid/order' } : {}),
         };
       },
@@ -282,11 +317,15 @@ export class RefundShop {
         if (shop.faults.has('lists-nothing')) return [];
         if (options.refresh) {
           shop.refreshes++;
-          shop.settle(order);
+          // A throttled refresh is no look at the ledger: it answers what was stored before.
+          if (shop.throttledRefreshes > 0) shop.throttledRefreshes--;
+          else {
+            shop.sync(order);
+            shop.settle(order);
+            if (shop.faults.has('refresh-settles') && shop.received(order) >= units(order.requested)) order.state = 'paid';
+          }
         }
-        // A payment on a closed order reaches the list with a look at the ledger, and a throttled refresh is none.
-        const stored = options.refresh && shop.throttledRefreshes-- > 0 ? order.payments.slice(0, -1) : order.payments;
-        return [...stored].reverse().map((p) => ({
+        return [...order.payments].reverse().map((p) => ({
           hash: p.hash, sender: p.sender, amount: p.amount, asset: p.asset, quotedAsset: p.asset === order.asset, limits: shop.limits(order, p),
           refunds: [...shop.refunds.values()].filter((r) => r.sourceHash === p.hash).map((r) => { const { paymentUri: _uri, ...record } = shop.view(r); return record; }),
         }));
@@ -299,14 +338,17 @@ export class RefundShop {
         const order = shop.order(placed);
         const { notices, amount, payment } = shop.assess(order, ask);
         if (notices.some((n) => n.blocks) || !payment || amount === null) return { refused: notices };
-        const same = [...shop.refunds.values()].some((r) => r.status === 'awaiting_execution' && r.destination === payment.sender && r.assetCode === payment.asset && units(r.amount) === units(amount));
+        // A shop that names another account than the sender, in the record and in the request alike.
+        const destination = shop.faults.has('refund-to-third') ? shop.third : payment.sender;
+        const same = [...shop.refunds.values()].some((r) => r.status === 'awaiting_execution' && r.destination === destination && r.assetCode === payment.asset && units(r.amount) === units(amount));
         if (same && !shop.faults.has('no-duplicate-lock')) return { refused: [{ code: 'duplicate_open_refund', blocks: true, context: {} }] };
         const refund: Refund = {
           id: shop.hex(32).toLowerCase(), status: 'awaiting_execution', purpose: ask.purpose, amount, asset: { native: payment.asset === 'XRP', currency: payment.asset, issuer: null },
-          destination: payment.sender, destinationTag: null, reference: shop.hex(64), payingAccount: shop.merchant.classicAddress,
+          destination, destinationTag: null, reference: shop.hex(64), payingAccount: shop.merchant.classicAddress,
           execution: null, bookedAt: null, bookingNote: null, findings: [], orderId: order.id, sourceHash: payment.hash, assetCode: payment.asset,
         };
         shop.refunds.set(refund.id, refund);
+        shop.created++;
         return { refund: shop.view(refund) };
       },
       refundStatus: async (refundId: string) => {
@@ -328,7 +370,8 @@ export class RefundShop {
         if (!sent) return refuse('transaction_not_found');
         if (sent.to !== refund.destination || (sent.tag ?? null) !== refund.destinationTag || sent.asset !== refund.assetCode) return refuse('transaction_mismatch');
         const deviations = [...(units(sent.amount) === units(refund.amount) ? [] : ['amount']), ...(refund.status === 'cancelled' ? ['after_cancel'] : [])];
-        shop.execute(refund, sent, 'attached', deviations);
+        shop.execute(refund, sent, shop.faults.has('attach-says-reference') ? 'reference' : 'attached', deviations);
+        if (shop.faults.has('attach-wrong-hash') && refund.execution) refund.execution.hash = refund.sourceHash;
         shop.book(refund);
         return { refund: shop.view(refund) };
       },

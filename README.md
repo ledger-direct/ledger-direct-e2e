@@ -67,7 +67,11 @@ RF-13 to RF-18 and RF-22. They need a driver with the refund methods (`receivedP
 Shopware's has them, over the plugin's admin routes and logged in as a user, since the plugin refuses a
 caller that is no user. The cases read a refund's payment request as a wallet does
 (`src/runner/refund-request.ts`) and refuse to pay one that is not test money: another network than the
-chain's testnet, no reference, a parameter the harness does not know. RF-04 needs an issued asset on
+chain's testnet, no reference, a parameter the harness does not know. A request a wallet could not pay
+as written is refused as well, and nothing is rounded to fit: an address with a wrong checksum, a tag
+beyond 32 bits, an amount of zero, a native amount finer than a drop, an asset other than the one the
+refund's record names. And a refund is paid to the run's own customer account only: a request that
+names another account is not signed, also when the shop's record names the same one. RF-04 needs an issued asset on
 the chain and a receiving account that can hold it; RF-15 runs the shop's scheduler and reads the list
 of received payments, which asks no node, so nothing but the scheduler can have found the payment.
 
