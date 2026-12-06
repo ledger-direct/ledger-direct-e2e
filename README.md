@@ -298,9 +298,10 @@ and the MCP tools alike (`src/chains/spend.ts`, wrapped around every ledger `led
 - `LD_E2E_RUN_BUDGET`, e.g. `XRP=15,RLUSD=5,USDC=5`, caps the sum per process and asset — per run for
   the CLI, per server start for MCP. Unset, there is no budget. Once set, an asset it does not name
   gets nothing.
-- `LD_E2E_REFUND_RUN_BUDGET`, in the same form, is the budget of a `run` that has refund cases: each
-  of them pays twice, the customer and then the merchant. Unset, such a run is under
-  `LD_E2E_RUN_BUDGET` like any other.
+- `LD_E2E_REFUND_RUN_BUDGET`, in the same form, is the budget of an `ld-e2e run` that has refund
+  cases: each of them pays twice, the customer and then the merchant. Unset, such a run is under
+  `LD_E2E_RUN_BUDGET` like any other. The MCP server does not read it: it has one budget from its
+  start, and `run_cases` charges every run to that one, refund cases included.
 
 A payment counts when it is about to be signed, the catalogue's deliberate wrong ones included.
 Crossing a limit is an error: the case fails, the wallet keeps its funds. The report carries what

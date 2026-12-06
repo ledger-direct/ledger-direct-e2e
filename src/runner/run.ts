@@ -1,8 +1,8 @@
 import { appliesTo, CASES, findCase, groupOf } from '../cases/catalogue.js';
 import type { Ledger, WithdrawnAsset } from '../chains/chain.js';
 import { warn } from '../chains/xrpl/reset.js';
-import { isAccountOf, treasurySeedVariable } from '../chains/index.js';
-import { spendGuard } from '../chains/spend.js';
+import { isAccountOf, ledgerFor, treasurySeedVariable } from '../chains/index.js';
+import { spendGuard, useRefundBudget } from '../chains/spend.js';
 import { requireSeed } from '../config.js';
 import type { Driver, ShopConfig } from '../drivers/driver.js';
 import type { CaseResult, Report } from '../report/report.js';
@@ -28,6 +28,25 @@ export interface RunOptions {
   timeoutMs: number;
   version: string;
   log: (line: string) => void;
+}
+
+/**
+ * The ledger for a run that is a process of its own (`ld-e2e run`): made under the refund
+ * budget when the selection has a refund case, under the run's budget otherwise.
+ *
+ * Choosing the budget and making the ledger are one step on purpose. The guard is fixed
+ * with the first ledger a process makes, and every ledger keeps the guard it was made with:
+ * a budget chosen afterwards would leave earlier ledgers on the other one. So a process
+ * that already has a guard is refused a refund budget (useRefundBudget()), whether or not
+ * anything was booked.
+ *
+ * Not for a process that outlives a run. The MCP server has one guard from its start, for
+ * every tool and every run: its `run_cases` makes its ledger with ledgerFor() and stays
+ * under the server's budget, refund cases included.
+ */
+export function ledgerForRun(chain: string, caseIds: readonly string[]): Ledger {
+  if (caseIds.some((id) => groupOf(id) === 'RF')) useRefundBudget();
+  return ledgerFor(chain);
 }
 
 export async function runCases(options: RunOptions): Promise<Report> {

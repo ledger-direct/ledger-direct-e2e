@@ -5,11 +5,14 @@
 - The catalogue carries the core's refund cases, RF-01 to RF-22, as a group of their own beside the
   payment cases; none has a runner yet. `--cases refund` is the set of those that do, and `automated`,
   `testnet` and `nightly` stay the payment cases. `report pr` fills `RF-` lines like `PS-` lines.
+- `report pr` fills and removes checklist lines inside the "Manual end-to-end tests" section only. A
+  line of a later section that starts with a case ID was replaced too, and removed for a skipped case.
 - A case can pay as the merchant, from the run's own receiving account, for the cases in which the
   merchant pays a refund (`CaseContext.payAsMerchant()`). Such a case is skipped on an account named
   with `--receiving-account`: the run holds no key for it. A refund counts against the run's budget.
-- `LD_E2E_REFUND_RUN_BUDGET` is the budget of a run with refund cases, where it is set; without it
-  such a run is under `LD_E2E_RUN_BUDGET`.
+- `LD_E2E_REFUND_RUN_BUDGET` is the budget of an `ld-e2e run` with refund cases, where it is set;
+  without it such a run is under `LD_E2E_RUN_BUDGET`. The MCP server has one budget from its start
+  and charges every run to it, refund cases included.
 - A payment can carry a `SourceTag` and an `InvoiceID` on the XRP Ledger and Xahau; a chain without
   them refuses a request that names one. `Ledger.requireDestinationTag()` and `Ledger.removeTrustline()`
   set `RequireDest` on an account and give a trust line up.

@@ -65,6 +65,106 @@ describe('mergeIntoBody and the refund cases', () => {
   });
 });
 
+/**
+ * Only the section's own lines are the harness's to fill. A checklist line of another
+ * section that starts with a case ID, a follow-up somebody noted, is theirs.
+ */
+describe('mergeIntoBody and the other sections', () => {
+  const mixed: Report = {
+    ...report,
+    results: [
+      { id: 'PS-05', title: 'Settled', target: 'shopware', outcome: 'pass', startedAt: '2026-12-06T09:00:00.000Z', durationMs: 1, states: [], evidence: [] },
+      { id: 'RF-01', title: 'A whole payment goes back', target: 'shopware', outcome: 'pass', startedAt: '2026-12-06T09:00:00.000Z', durationMs: 1, states: [], evidence: [] },
+      { id: 'PS-01', title: 'Waiting', target: 'shopware', outcome: 'skip', reason: 'not this time', startedAt: '2026-12-06T09:00:00.000Z', durationMs: 0, states: [], evidence: [] },
+      { id: 'RF-13', title: 'Paid after cancelling', target: 'shopware', outcome: 'skip', reason: 'not automated yet', startedAt: '2026-12-06T09:00:00.000Z', durationMs: 0, states: [], evidence: [] },
+    ],
+  };
+  const followUps = ['- [ ] PS-05', '- [ ] RF-01', '- [ ] PS-01', '- [ ] RF-13 Paid after cancelling'];
+  const withFollowUps = `## Manual end-to-end tests
+
+- [ ] PS-05 Settled
+- [ ] RF-01 A whole payment goes back
+- [ ] PS-01 Waiting
+- [ ] RF-13 Paid after cancelling
+
+## Follow-ups
+
+${followUps.join('\n')}
+`;
+
+  it('fills and removes lines inside the section only, for payment and refund cases alike', () => {
+    const merged = mergeIntoBody(withFollowUps, mixed);
+    const [section, after] = merged.body.split('## Follow-ups');
+
+    expect(section).toMatch(/- \[x\] PS-05 Settled — ld-e2e/);
+    expect(section).toMatch(/- \[x\] RF-01 A whole payment goes back — ld-e2e/);
+    expect(section).not.toContain('PS-01');
+    expect(section).not.toContain('RF-13');
+    expect(after.trim().split('\n')).toEqual(followUps);
+    expect(merged.replaced).toEqual(['PS-05', 'RF-01']);
+  });
+
+  it('adds a case the section does not list, although another section names it', () => {
+    const body = '## Manual end-to-end tests\n\n- [ ] Something by hand\n\n## Follow-ups\n\n- [ ] RF-01\n';
+    const merged = mergeIntoBody(body, mixed);
+    const [section, after] = merged.body.split('## Follow-ups');
+
+    expect(merged.missing).toEqual(['PS-05', 'RF-01']);
+    expect(section).toMatch(/- \[x\] RF-01 A whole payment goes back — ld-e2e/);
+    expect(after.trim()).toBe('- [ ] RF-01');
+  });
+
+  it('fills the lines of a sub-section: a deeper heading does not end the section', () => {
+    const body = `## Manual end-to-end tests
+
+- [ ] PS-05 Settled
+- [ ] PS-01 Waiting
+
+### Refunds
+
+- [ ] RF-01 A whole payment goes back
+- [ ] RF-13 Paid after cancelling
+
+## Follow-ups
+
+- [ ] RF-01
+`;
+    const merged = mergeIntoBody(body, mixed);
+    const [section, after] = merged.body.split('## Follow-ups');
+
+    expect(merged.replaced).toEqual(['PS-05', 'RF-01']);
+    expect(merged.missing).toEqual([]);
+    expect(section.match(/RF-01/g)).toHaveLength(1);
+    expect(section).toMatch(/### Refunds\n\n- \[x\] RF-01 A whole payment goes back — ld-e2e/);
+    expect(section).not.toContain('RF-13');
+    expect(after.trim()).toBe('- [ ] RF-01');
+  });
+
+  it('ends the section at a heading above its own level too, and reaches a line right before it', () => {
+    const body = '### Manual end-to-end tests\n- [ ] PS-05 Settled\n# Notes\n- [ ] PS-05\n';
+    const merged = mergeIntoBody(body, mixed);
+
+    expect(merged.body).toMatch(/^### Manual end-to-end tests\n- \[x\] PS-05 Settled — ld-e2e/);
+    expect(merged.body).toContain('# Notes\n- [ ] PS-05\n');
+    expect(merged.replaced).toEqual(['PS-05']);
+  });
+
+  it('ends a deeper section at the next heading of its own level', () => {
+    const body = '# Checks\n\n### Manual end-to-end tests\n\n- [ ] PS-05 Settled\n\n### By hand\n\n- [ ] PS-05\n';
+    const merged = mergeIntoBody(body, mixed);
+
+    expect(merged.body).toMatch(/### Manual end-to-end tests\n\n- \[x\] PS-05 Settled — ld-e2e/);
+    expect(merged.body).toContain('### By hand\n\n- [ ] PS-05\n');
+  });
+
+  it('still reaches the last line of a section that ends the body without a line break', () => {
+    const merged = mergeIntoBody('## Manual end-to-end tests\n\n- [ ] PS-05', mixed);
+
+    expect(merged.replaced).toEqual(['PS-05']);
+    expect(merged.body).toMatch(/- \[x\] PS-05 Settled — ld-e2e/);
+  });
+});
+
 describe('mergeIntoBody', () => {
   it('ticks passed cases, keeps failed ones open, leaves other lines alone', () => {
     const merged = mergeIntoBody(body, report);

@@ -2,10 +2,9 @@
 import { readFile } from 'node:fs/promises';
 import { Command } from 'commander';
 import { Wallet } from 'xrpl';
-import { CASES, findCase, groupOf } from './cases/catalogue.js';
+import { CASES, findCase } from './cases/catalogue.js';
 import type { ChainId } from './chains/chain.js';
 import { CHAINS, isAccountOf, isChain, ledgerFor, treasurySeedVariable } from './chains/index.js';
-import { useRefundBudget } from './chains/spend.js';
 import { TESTNET_ISSUED, assetFromCurrency, isAsset } from './chains/xrpl/assets.js';
 import { withClient } from './chains/xrpl/client.js';
 import { bookOffers, buy } from './chains/xrpl/dex.js';
@@ -20,7 +19,7 @@ import type { Target } from './drivers/factory.js';
 import { DEFAULT_QUOTE_EXPIRY_SECONDS, defaultShopAccount, shopAccountVariables } from './runner/defaults.js';
 import { mergeIntoBody, readPrBody, writePrBody } from './report/pr.js';
 import { markdown, writeReport } from './report/report.js';
-import { resolveCaseIds, runCases } from './runner/run.js';
+import { ledgerForRun, resolveCaseIds, runCases } from './runner/run.js';
 import { HARNESS_VERSION } from './version.js';
 import { DEFAULT_WALLET_FILE } from './sep7/accounts.js';
 import { sep7CodesCommand, sep7Summary } from './sep7/command.js';
@@ -315,11 +314,10 @@ program
       container: opts.container,
     });
     const caseIds = resolveCaseIds(opts.cases);
-    // Before the ledger is made: a run with refund cases is charged to the refund budget, where one is set.
-    if (caseIds.some((id) => groupOf(id) === 'RF')) useRefundBudget();
     const report = await runCases({
       driver,
-      ledger: ledgerFor(chain()),
+      // A run with refund cases is charged to the refund budget, where one is set (ledgerForRun()).
+      ledger: ledgerForRun(chain(), caseIds),
       baseUrl,
       caseIds,
       receivingAccount: opts.receivingAccount,

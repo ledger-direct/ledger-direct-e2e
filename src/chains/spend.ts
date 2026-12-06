@@ -138,12 +138,16 @@ export function spendGuard(): SpendGuard {
  * then read with LD_E2E_REFUND_RUN_BUDGET where that is set. Where it is not, nothing
  * changes and the run is under LD_E2E_RUN_BUDGET.
  *
- * Before the first ledger is made: a guard that has booked payments is not swapped for an
- * empty one. Calling it later is a mistake in the caller and is refused.
+ * Before the first ledger is made, and so before anything else asks for the guard: every
+ * ledger keeps the guard it was made with, so a guard that exists is not swapped, booked or
+ * not; a second one beside it would be a second budget. Calling this later is a mistake in
+ * the caller and is refused. A run that is a process of its own does it in one step with
+ * its ledger (runner/run.ts, ledgerForRun()); a process that outlives a run (the MCP
+ * server) never calls it and keeps the one budget it started with.
  */
 export function useRefundBudget(env: NodeJS.ProcessEnv = process.env): void {
   if (!env[REFUND_RUN_BUDGET_VARIABLE]?.trim()) return;
-  if (processGuard) throw new Error('the spend guard is already in use: the refund budget has to be chosen before the first ledger is made');
+  if (processGuard) throw new Error('this process already has a spend guard, and its ledgers are charged to it: the refund budget has to be chosen before the first ledger is made');
   processGuard = SpendGuard.fromEnv(env, REFUND_RUN_BUDGET_VARIABLE);
 }
 
