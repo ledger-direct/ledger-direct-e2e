@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { Wallet } from 'xrpl';
+import { classicAddressToXAddress, Wallet } from 'xrpl';
 import { TESTNET_ISSUED } from '../src/chains/xrpl/assets.js';
-import { parseRefundRequest, RefundRequestError } from '../src/runner/refund-request.js';
+import { parseRefundRequest, refundAsset, RefundRequestError } from '../src/runner/refund-request.js';
 
 // A fresh random address: nothing here is derived from a real seed.
 const customer = Wallet.generate().classicAddress;
@@ -63,7 +63,13 @@ describe('a refund\'s payment request', () => {
       [`${base}&amount=1&memo=hello&invoiceid=${REFERENCE}&network=TESTNET`, /unknown parameter "memo"/],
       [`${base}&amount=1&currency=${TESTNET_ISSUED.RLUSD.currency}&invoiceid=${REFERENCE}&network=TESTNET`, /"currency" and "issuer" come together/],
       [`${base}&amount=1&currency=${TESTNET_ISSUED.RLUSD.currency}&issuer=${customer}&invoiceid=${REFERENCE}&network=TESTNET`, /no issued asset of XRPL's testnet/],
-      [`${base}&amount=1&currency=${TESTNET_ISSUED.RLUSD.currency}&issuer=${TESTNET_ISSUED.RLUSD.issuer}&invoiceid=${REFERENCE}&network=XAHAUTESTNET`, /pays test money only|no issued asset/],
+      [`${base}&amount=1&currency=${TESTNET_ISSUED.RLUSD.currency}&issuer=${TESTNET_ISSUED.RLUSD.issuer}&invoiceid=${REFERENCE}&network=XAHAUTESTNET`, /pays test money only/],
+      [`${base}&dt=4294967296&amount=1&invoiceid=${REFERENCE}&network=TESTNET`, /"dt" is no tag/],
+      [`${base}&dt=9999999999&amount=1&invoiceid=${REFERENCE}&network=TESTNET`, /"dt" is no tag/],
+      [`${base}&amount=0&invoiceid=${REFERENCE}&network=TESTNET`, /"amount" is zero/],
+      [`${base}&amount=0.000&invoiceid=${REFERENCE}&network=TESTNET`, /"amount" is zero/],
+      [`${base}&amount=0.0000001&invoiceid=${REFERENCE}&network=TESTNET`, /"amount" is finer than the smallest unit of XRP/],
+      [`${base}&amount=12.1234567&invoiceid=${REFERENCE}&network=TESTNET`, /"amount" is finer than the smallest unit of XRP/],
     ];
     for (const [uri, says] of refused) {
       expect(() => parseRefundRequest(uri, 'XRPL'), uri).toThrow(says);
@@ -71,7 +77,68 @@ describe('a refund\'s payment request', () => {
     }
   });
 
+  it('is refused for a token on Xahau, whose test setup has none: the asset is looked at, not only the network', () => {
+    const uri = `${base}&amount=1&currency=${TESTNET_ISSUED.RLUSD.currency}&issuer=${TESTNET_ISSUED.RLUSD.issuer}&invoiceid=${REFERENCE}&network=XAHAUTESTNET`;
+
+    expect(() => parseRefundRequest(uri, 'XAHAU')).toThrow(/no issued asset of XAHAU's testnet/);
+  });
+
+  it('is refused for an address whose checksum is wrong, and for an X-address', () => {
+    // One character changed: the shape is still an address's.
+    const mistyped = customer.slice(0, -1) + (customer.endsWith('a') ? 'b' : 'a');
+    const xAddress = classicAddressToXAddress(customer, 7, true);
+
+    expect(mistyped).toMatch(/^r[1-9A-HJ-NP-Za-km-z]{24,34}$/);
+    for (const to of [mistyped, xAddress]) {
+      expect(() => parseRefundRequest(`https://xrplf.org//send?to=${to}&amount=1&invoiceid=${REFERENCE}&network=TESTNET`, 'XRPL'), to).toThrow(/"to" is no account/);
+    }
+  });
+
+  it('keeps a native amount as written when it is a whole number of drops, and does not hold a token to six places', () => {
+    const native = (amount: string): string => parseRefundRequest(`${base}&amount=${amount}&invoiceid=${REFERENCE}&network=TESTNET`, 'XRPL').amount;
+    expect(native('0.000001')).toBe('0.000001');
+    expect(native('0.5000000')).toBe('0.5000000');
+    expect(native('20')).toBe('20');
+    expect(parseRefundRequest(`${base}&amount=0.000001&invoiceid=${REFERENCE}&network=XAHAUTESTNET`, 'XAHAU').amount).toBe('0.000001');
+    expect(() => parseRefundRequest(`${base}&amount=0.0000001&invoiceid=${REFERENCE}&network=XAHAUTESTNET`, 'XAHAU')).toThrow(/finer than the smallest unit of XAH/);
+
+    const token = `${base}&amount=2.1234567&currency=${TESTNET_ISSUED.RLUSD.currency}&issuer=${TESTNET_ISSUED.RLUSD.issuer}&invoiceid=${REFERENCE}&network=TESTNET`;
+    expect(parseRefundRequest(token, 'XRPL')).toMatchObject({ amount: '2.1234567', asset: 'RLUSD' });
+  });
+
   it('has no form on a chain without refunds', () => {
     expect(() => parseRefundRequest(`${base}&amount=1&invoiceid=${REFERENCE}&network=TESTNET`, 'STELLAR')).toThrow(/STELLAR has no refund requests/);
+  });
+});
+
+/**
+ * A refund's record names its asset, and its request has to be in that asset. Both are read
+ * with the same table, so they can only agree on an asset the chain's testnet setup has.
+ */
+describe('the asset a refund\'s record names', () => {
+  it('is the chain\'s native asset for a native refund', () => {
+    expect(refundAsset({ native: true, currency: 'XRP', issuer: null }, 'XRPL')).toBe('XRP');
+    expect(refundAsset({ native: true, currency: 'XAH', issuer: null }, 'XAHAU')).toBe('XAH');
+  });
+
+  it('is the token with that currency and issuer for an issued refund', () => {
+    for (const [code, issued] of Object.entries(TESTNET_ISSUED)) {
+      expect(refundAsset({ native: false, currency: issued.currency, issuer: issued.issuer }, 'XRPL')).toBe(code);
+    }
+  });
+
+  it('is refused when the record does not hold together', () => {
+    const refused: [{ native: boolean; currency: string; issuer: string | null }, 'XRPL' | 'XAHAU' | 'STELLAR', RegExp][] = [
+      [{ native: true, currency: 'XAH', issuer: null }, 'XRPL', /a native refund on XRPL is in XRP/],
+      [{ native: true, currency: 'XRP', issuer: TESTNET_ISSUED.RLUSD.issuer }, 'XRPL', /has no issuer/],
+      [{ native: false, currency: TESTNET_ISSUED.RLUSD.currency, issuer: null }, 'XRPL', /without an issuer/],
+      [{ native: false, currency: TESTNET_ISSUED.RLUSD.currency, issuer: customer }, 'XRPL', /no issued asset of XRPL's testnet/],
+      [{ native: false, currency: 'XRP', issuer: TESTNET_ISSUED.RLUSD.issuer }, 'XRPL', /no issued asset of XRPL's testnet/],
+      [{ native: true, currency: 'XLM', issuer: null }, 'STELLAR', /STELLAR has no refund requests/],
+    ];
+    for (const [asset, chain, says] of refused) {
+      expect(() => refundAsset(asset, chain), JSON.stringify(asset)).toThrow(says);
+      expect(() => refundAsset(asset, chain), JSON.stringify(asset)).toThrow(RefundRequestError);
+    }
   });
 });

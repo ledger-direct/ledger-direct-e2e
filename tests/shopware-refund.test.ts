@@ -277,10 +277,14 @@ describe('the Shopware driver and the refund routes', () => {
   it('previews without creating', async () => {
     answers['POST /api/_action/ledger-direct/refund/preview'] = { status: 200, body: { preview: { allowed: true, notices: [{ code: 'paid_before', blocks: false, context: { hash: EXECUTION } }], amount: { value: '10', currency: null, issuer: null }, limit: '30', destination: CUSTOMER, destination_tag: null, destination_origin: 'sender', paying_account: MERCHANT, needs_own_wallet_confirmation: true, source_tag: null } } };
 
+    // The create route would answer: a preview that also created would not be stopped by the server.
+    answers['POST /api/_action/ledger-direct/refund'] = { status: 201, body: { refund: payload(), paymentUri: URI } };
+
     const preview = await driver().refundPreview(ORDER, { sourceHash: SOURCE, purpose: 'order_refund', everything: true });
 
     expect(preview).toEqual({ allowed: true, notices: [{ code: 'paid_before', blocks: false, context: { hash: EXECUTION } }], amount: '10', destination: CUSTOMER, destinationTag: null });
     expect(calls.find((c) => c.path.endsWith('/preview'))!.body).toEqual({ orderTransactionId: TRANSACTION, sourceHash: SOURCE, purpose: 'order_refund', everything: true });
+    expect(calls.filter((c) => c.method === 'POST').map((c) => c.path)).toEqual(['/api/_action/ledger-direct/refund/preview']);
   });
 
   it('reads a refund with what the look at the ledger was, cancels with what became of it, and names a transaction', async () => {
