@@ -65,7 +65,7 @@ export interface CaseSpec {
 export type PlatformName = 'prestashop' | 'shopware' | 'woocommerce' | 'magento';
 
 /** What a driver has to offer for the refund cases (drivers/driver.ts); a platform without them skips those cases. */
-export type RefundDriverMethod = 'receivedPayments' | 'refundPreview' | 'createRefund' | 'refundStatus' | 'cancelRefund' | 'attachRefundHash';
+export type RefundDriverMethod = 'receivedPayments' | 'refundPreview' | 'createRefund' | 'refundStatus' | 'cancelRefund' | 'attachRefundHash' | 'refundNotice';
 
 /** What nearly every refund case does: list the payment, create the refund, read it. */
 const REFUND = ['receivedPayments', 'createRefund', 'refundStatus'] as const;
@@ -116,7 +116,7 @@ export const CASES: readonly CaseSpec[] = [
   { id: 'RF-01', pays: true, needsMerchant: true, needsDriver: REFUND, title: 'A whole payment goes back', asset: 'XRP',
     summary: 'Pay an order in full, refund everything to the sender with the confirmation, the merchant pays the request.',
     expects: ['the request names the sender, the exact amount, an invoiceid and no dt', 'executed with the payment\'s hash, matched by reference, no deviation', 'booked once', 'the order shows as refunded'] },
-  { id: 'RF-02', pays: true, needsMerchant: true, needsDriver: [...REFUND, 'refundPreview'], title: 'Two partial refunds, and no third beyond the rest', asset: 'XRP',
+  { id: 'RF-02', pays: true, needsMerchant: true, needsDriver: REFUND, title: 'Two partial refunds, and no third beyond the rest', asset: 'XRP',
     summary: 'Refund a part and then the rest of a payment, paying each; then ask for the smallest unit more.',
     expects: ['both are executed', 'after the first the platform shows a partial refund, after the second a full one', 'a third is refused with amount_exceeds_refundable'] },
   { id: 'RF-03', pays: true, needsMerchant: true, needsDriver: [...REFUND, 'refundPreview'], title: 'What was paid in excess goes back', asset: 'XRP',
@@ -176,7 +176,7 @@ export const CASES: readonly CaseSpec[] = [
   { id: 'RF-21', pays: true, needsMerchant: true, needsDriver: REFUND, title: 'The sender\'s own address, typed in', asset: 'XRP',
     summary: 'Pay with a SourceTag; refund to a named address that is the sender\'s without a tag, then with the source tag as its tag.',
     expects: ['the first is refused with sender_may_be_shared as in RF-10', 'the second is created and executed'] },
-  { id: 'RF-22', pays: true, needsDriver: ['receivedPayments', 'createRefund', 'cancelRefund'], title: 'A refund is under way and the customer opens the payment page', asset: 'XRP',
+  { id: 'RF-22', pays: true, needsDriver: ['receivedPayments', 'createRefund', 'cancelRefund', 'refundNotice'], title: 'A refund is under way and the customer opens the payment page', asset: 'XRP',
     summary: 'Pay part of an order, create an order refund and leave it open, open the payment page; cancel the refund.',
     expects: ['the page shows that a refund is in progress instead of asking for the rest', 'the status sends an open page away', 'after the refund is cancelled the page asks for payment again'] },
 ];
