@@ -30,6 +30,21 @@ export interface PaymentPageFields {
 
 const STATES: readonly State[] = ['waiting', 'partial', 'wrong_asset', 'settled', 'expired'];
 
+/**
+ * What a payment page shows in place of the payment request while a refund holds the order:
+ * the element `data-ld-refund-notice`, with `open` (a refund is being processed) or `executed`
+ * (one was paid out). Null for any other page.
+ *
+ * Such a page is not a payment page of the contract: it must not carry `data-ld-page`, or the
+ * script would start and poll from a page it would be sent back to. A page that has both is
+ * read as no notice, so a case that expects one fails on it.
+ */
+export function readRefundNotice(html: string): 'open' | 'executed' | null {
+  const notice = attr(html, 'data-ld-refund-notice');
+  if (notice !== 'open' && notice !== 'executed') return null;
+  return /\sdata-ld-page(=|\s|>)/.test(html) ? null : notice;
+}
+
 export function readPaymentPage(html: string): PaymentPageFields | undefined {
   const state = attr(html, 'data-ld-state');
   if (!state || !isState(state)) return undefined;

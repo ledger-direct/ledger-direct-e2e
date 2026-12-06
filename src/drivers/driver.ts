@@ -136,10 +136,9 @@ export interface RefundFinding {
 }
 
 /**
- * A refund as the shop reports it: the core's status payload, the same in every plugin, and
- * beside it the payment request the merchant signs.
+ * A refund as the shop's record has it: the core's status payload, the same in every plugin.
  */
-export interface RefundView {
+export interface RefundRecord {
   id: string;
   status: 'awaiting_execution' | 'executed' | 'cancelled';
   purpose: string;
@@ -152,13 +151,17 @@ export interface RefundView {
   reference: string;
   /** The account the request asks to pay from: the shop's receiving account of the source payment. */
   payingAccount: string;
-  /** What a wallet opens and a QR code encodes; null once the refund no longer awaits execution. */
-  paymentUri: string | null;
   execution: { hash: string; deliveredAmount: string | null; matchedBy: string; deviations: string[] } | null;
   /** Unix time at which the platform took note of the execution; null while it has not. */
   bookedAt: number | null;
   bookingNote: string | null;
   findings: RefundFinding[];
+}
+
+/** A refund as a route that is about this refund answers it: the record, and beside it the payment request the merchant signs. */
+export interface RefundView extends RefundRecord {
+  /** What a wallet opens and a QR code encodes; null once the refund no longer awaits execution. */
+  paymentUri: string | null;
 }
 
 /** One payment an order received, and what of it can still go back. */
@@ -172,8 +175,12 @@ export interface ReceivedPaymentView {
   quotedAsset: boolean;
   /** Per purpose that is possible right now, the most a new refund may ask for. */
   limits: Record<string, string>;
-  /** The ids of the refunds of this payment, oldest first. */
-  refundIds: string[];
+  /**
+   * The refunds of this payment as the shop's tables have them, oldest first. With the
+   * payment request where the list carries it (null once a refund is closed); a list that
+   * does not say leaves it out.
+   */
+  refunds: (RefundRecord & { paymentUri?: string | null })[];
 }
 
 /** A refund the core accepted, or the reasons it gave for refusing. */
@@ -237,8 +244,14 @@ export interface Driver {
    * user of the back office: a refund names who created it, and a caller that is no user is
    * refused by the plugin.
    */
-  /** The payments the order received on its LedgerDirect payment, newest first, from the shop's own tables. */
-  receivedPayments?(order: PlacedOrder): Promise<ReceivedPaymentView[]>;
+  /**
+   * The payments the order received on its LedgerDirect payment, newest first, with their
+   * refunds, from the shop's own tables: no node is asked and nothing is booked by reading it,
+   * so it shows what the shop did by itself (RF-15). With `refresh` the shop fetches what is
+   * on the ledger first, as the merchant's "Refresh" button does: for a payment on an order
+   * nothing polls any more.
+   */
+  receivedPayments?(order: PlacedOrder, options?: { refresh?: boolean }): Promise<ReceivedPaymentView[]>;
   /** What the request would do. Asks the ledger; stores nothing. */
   refundPreview?(order: PlacedOrder, ask: RefundAsk): Promise<RefundPreviewView>;
   /** Creates the refund, awaiting execution, or says why not. */
@@ -252,6 +265,12 @@ export interface Driver {
   cancelRefund?(refundId: string): Promise<{ refund: RefundView; outcome: string }>;
   /** Names the transaction that paid the refund, one the shop did not recognise by itself. */
   attachRefundHash?(refundId: string, hash: string): Promise<RefundAnswer>;
+  /**
+   * What the order's payment page shows in place of the payment request while a refund holds
+   * the order: `open` for a refund that is being processed, `executed` for one that was paid
+   * out. Null for a page that asks for the payment as usual.
+   */
+  refundNotice?(order: PlacedOrder): Promise<'open' | 'executed' | null>;
   /** Whatever settles orders without a browser: cron URL, scheduled task, WP-cron. Returns what it answered. */
   safetyNet(): Promise<unknown>;
   /**
