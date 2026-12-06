@@ -83,7 +83,7 @@ function isHarnessLine(rest: string, id: string): boolean {
  * Where the section is over: the next heading of its own level or above. A deeper heading
  * is a sub-section of it (cases grouped under "### Refunds" are still the section's).
  * findSectionEnd() below is where a missing case is added: before the first heading of any
- * level, so next to the section's own list.
+ * level, so next to the section's own list and never beyond this bound.
  */
 function findSectionBound(text: string, sectionStart: number): number {
   const afterHeading = text.indexOf('\n', sectionStart) + 1;
@@ -95,7 +95,8 @@ function findSectionBound(text: string, sectionStart: number): number {
 
 function findSectionEnd(text: string, sectionStart: number): number {
   const afterHeading = text.indexOf('\n', sectionStart) + 1;
-  const next = text.slice(afterHeading).search(/^##+\s/m);
+  // Any heading, a single # too: what is added has to land inside findSectionBound(), or the next run does not find it.
+  const next = text.slice(afterHeading).search(/^#+\s/m);
   return next === -1 ? text.length : afterHeading + next;
 }
 

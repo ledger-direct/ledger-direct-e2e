@@ -157,6 +157,31 @@ ${followUps.join('\n')}
     expect(merged.body).toContain('### By hand\n\n- [ ] PS-05\n');
   });
 
+  it('adds a missing case before a heading above the section\'s level, where the next run finds it again', () => {
+    const body = '## Manual end-to-end tests\n\n- [ ] Something by hand\n\n# Notes\n\nfree text\n';
+    const first = mergeIntoBody(body, mixed);
+    const [section, notes] = first.body.split('# Notes');
+
+    expect(first.missing).toEqual(['PS-05', 'RF-01']);
+    expect(section).toMatch(/- \[x\] PS-05 Settled — ld-e2e/);
+    expect(section).toMatch(/- \[x\] RF-01 A whole payment goes back — ld-e2e/);
+    expect(notes).toBe('\n\nfree text\n');
+
+    const second = mergeIntoBody(first.body, mixed);
+    expect(second.missing).toEqual([]);
+    expect(second.replaced).toEqual(['PS-05', 'RF-01']);
+    expect(second.body).toBe(first.body);
+  });
+
+  it('adds a missing case to the section\'s own list, before its first sub-section', () => {
+    const body = '## Manual end-to-end tests\n\n- [ ] Something by hand\n\n### Refunds\n\n- [ ] RF-01 A whole payment goes back\n\n## Follow-ups\n';
+    const merged = mergeIntoBody(body, mixed);
+
+    expect(merged.missing).toEqual(['PS-05']);
+    expect(merged.body.indexOf('PS-05 Settled — ld-e2e')).toBeLessThan(merged.body.indexOf('### Refunds'));
+    expect(merged.body.indexOf('PS-05 Settled — ld-e2e')).toBeGreaterThan(merged.body.indexOf('Something by hand'));
+  });
+
   it('still reaches the last line of a section that ends the body without a line break', () => {
     const merged = mergeIntoBody('## Manual end-to-end tests\n\n- [ ] PS-05', mixed);
 
