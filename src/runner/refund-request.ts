@@ -42,6 +42,14 @@ const MAX_TAG = 4294967295;
 /** A decimal with a digit that is not zero beyond the sixth place: finer than a drop. */
 const FINER_THAN_A_DROP = /\.\d{6}\d*[1-9]/;
 
+/**
+ * A token amount on the ledger: a mantissa of sixteen digits at most, times a power of ten from
+ * -96 to 80 (the binary codec's `assertIouIsValid`, rippled's `STAmount`).
+ */
+const TOKEN_DIGITS = 16;
+const TOKEN_MIN_EXPONENT = -96;
+const TOKEN_MAX_EXPONENT = 80;
+
 export function parseRefundRequest(uri: string, chain: ChainId): MerchantPayment {
   const profile = PROFILES[chain];
   const testnet = TESTNET_KEYS[chain];
@@ -75,6 +83,8 @@ export function parseRefundRequest(uri: string, chain: ChainId): MerchantPayment
   const asset = assetOf(read.currency, read.issuer, profile);
   // The native asset has six places. The amount stays as written; what the ledger cannot hold is refused, not rounded.
   if (asset === profile.nativeAsset && FINER_THAN_A_DROP.test(read.amount)) throw new RefundRequestError(`"amount" is finer than the smallest unit of ${profile.nativeAsset}`);
+  // A token holds sixteen significant digits. More would be rounded on the way to the ledger, so they are refused too.
+  if (asset !== profile.nativeAsset && !isATokenAmount(read.amount)) throw new RefundRequestError(`"amount" is no amount of a token: more than ${TOKEN_DIGITS} significant digits, or out of the ledger's range`);
 
   return {
     to: read.to,
@@ -83,6 +93,16 @@ export function parseRefundRequest(uri: string, chain: ChainId): MerchantPayment
     asset,
     invoiceId: read.invoiceid,
   };
+}
+
+/** Whether a plain decimal above zero is a token amount the ledger holds exactly. */
+function isATokenAmount(amount: string): boolean {
+  const [whole, fraction = ''] = amount.split('.');
+  const digits = `${whole}${fraction}`.replace(/^0+/, '');
+  if (digits.replace(/0+$/, '').length > TOKEN_DIGITS) return false;
+  // The power of ten of the leading digit; the ledger stores it less fifteen, with a sixteen-digit mantissa.
+  const exponent = digits.length - fraction.length - 1 - (TOKEN_DIGITS - 1);
+  return exponent >= TOKEN_MIN_EXPONENT && exponent <= TOKEN_MAX_EXPONENT;
 }
 
 /**

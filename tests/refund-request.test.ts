@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { classicAddressToXAddress, Wallet } from 'xrpl';
+import { classicAddressToXAddress, encode, Wallet } from 'xrpl';
 import { TESTNET_ISSUED } from '../src/chains/xrpl/assets.js';
 import { parseRefundRequest, refundAsset, RefundRequestError } from '../src/runner/refund-request.js';
 
@@ -99,11 +99,45 @@ describe('a refund\'s payment request', () => {
     expect(native('0.000001')).toBe('0.000001');
     expect(native('0.5000000')).toBe('0.5000000');
     expect(native('20')).toBe('20');
+    // Seventeen significant digits, whole drops: XRP is counted in drops, not held to a token's sixteen digits.
+    expect(native('12345678901.123456')).toBe('12345678901.123456');
     expect(parseRefundRequest(`${base}&amount=0.000001&invoiceid=${REFERENCE}&network=XAHAUTESTNET`, 'XAHAU').amount).toBe('0.000001');
     expect(() => parseRefundRequest(`${base}&amount=0.0000001&invoiceid=${REFERENCE}&network=XAHAUTESTNET`, 'XAHAU')).toThrow(/finer than the smallest unit of XAH/);
 
     const token = `${base}&amount=2.1234567&currency=${TESTNET_ISSUED.RLUSD.currency}&issuer=${TESTNET_ISSUED.RLUSD.issuer}&invoiceid=${REFERENCE}&network=TESTNET`;
     expect(parseRefundRequest(token, 'XRPL')).toMatchObject({ amount: '2.1234567', asset: 'RLUSD' });
+  });
+
+  it('refuses a token amount the ledger cannot hold exactly, and agrees with the ledger\'s codec where it ends', () => {
+    const { currency, issuer } = TESTNET_ISSUED.RLUSD;
+    const read = (amount: string): string => parseRefundRequest(`${base}&amount=${amount}&currency=${currency}&issuer=${issuer}&invoiceid=${REFERENCE}&network=TESTNET`, 'XRPL').amount;
+    // What signing does with it: the codec refuses what it would have to round.
+    const signable = (amount: string): boolean => {
+      try {
+        encode({ TransactionType: 'Payment', Account: customer, Destination: customer, Amount: { currency, issuer, value: amount } });
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const zeros = (n: number): string => '0'.repeat(n);
+    const edges: [string, boolean][] = [
+      ['1.234567890123456', true], // sixteen significant digits
+      ['1.2345678901234567', false], // seventeen
+      ['1.12345678901234567', false],
+      [`1${zeros(18)}`, true], // many digits, one of them significant
+      ['12345678901234560000', true],
+      ['12345678901234567000', false],
+      [`0.${zeros(80)}1`, true], // the smallest power of ten a token has
+      [`0.${zeros(81)}1`, false],
+      [`1${zeros(95)}`, true], // the largest
+      [`1${zeros(96)}`, false],
+    ];
+    for (const [amount, fits] of edges) {
+      expect(signable(amount), `the codec on ${amount.length > 30 ? `${amount.slice(0, 12)}… (${amount.length} characters)` : amount}`).toBe(fits);
+      if (fits) expect(read(amount)).toBe(amount);
+      else expect(() => read(amount)).toThrow(/"amount" is no amount of a token/);
+    }
   });
 
   it('has no form on a chain without refunds', () => {
