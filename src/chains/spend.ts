@@ -12,6 +12,10 @@ import type { AccountSetResult, Authorization, Balances, ChainAsset, ChainId, Fr
  *   budget of zero: a run that pays in something nobody budgeted fails loudly.
  *   Unset, there is no budget (local use as before). For the MCP server the
  *   process is the server start.
+ * - LD_E2E_REFUND_RUN_BUDGET is the same for a run of refund cases (useRefundBudget()):
+ *   each of those pays twice, the customer and then the merchant, so the budget of a
+ *   payment run does not fit it, and a refund run must not get a payment run's room
+ *   without anybody saying so. Unset, such a run is under LD_E2E_RUN_BUDGET like any other.
  *
  * A payment counts when it is about to be signed, whatever the ledger makes of
  * it: a rejected payment still left the wallet's intent, and the deliberate
@@ -41,12 +45,17 @@ function fromUnits(units: bigint): string {
   return fraction === '' ? whole.toString() : `${whole}.${fraction}`;
 }
 
-export function parseBudget(spec: string): Map<string, bigint> {
+/** The variable a run's budget is read from, and the one a run of refund cases reads first. */
+export const RUN_BUDGET_VARIABLE = 'LD_E2E_RUN_BUDGET';
+export const REFUND_RUN_BUDGET_VARIABLE = 'LD_E2E_REFUND_RUN_BUDGET';
+
+/** @param variable the variable the text came from, for the message of a text that does not read */
+export function parseBudget(spec: string, variable: string = RUN_BUDGET_VARIABLE): Map<string, bigint> {
   const budget = new Map<string, bigint>();
   for (const part of spec.split(',').map((p) => p.trim()).filter(Boolean)) {
     const [asset, amount] = part.split('=').map((s) => s?.trim());
-    if (!asset || amount === undefined) throw new SpendLimitError(`LD_E2E_RUN_BUDGET: "${part}" is not ASSET=amount`);
-    budget.set(asset.toUpperCase(), toUnits(amount, `LD_E2E_RUN_BUDGET ${asset}`));
+    if (!asset || amount === undefined) throw new SpendLimitError(`${variable}: "${part}" is not ASSET=amount`);
+    budget.set(asset.toUpperCase(), toUnits(amount, `${variable} ${asset}`));
   }
   return budget;
 }
@@ -59,17 +68,22 @@ export class SpendGuard {
   private readonly spentUnits = new Map<string, bigint>();
   private readonly maxUnits?: bigint;
 
-  /** @param maxPayment the cap for every asset; undefined keeps the defaults per asset */
+  /**
+   * @param maxPayment the cap for every asset; undefined keeps the defaults per asset
+   * @param budgetVariable the variable the budget came from, named in a refusal
+   */
   constructor(
     readonly maxPayment: string | undefined,
     private readonly budget?: Map<string, bigint>,
+    private readonly budgetVariable: string = RUN_BUDGET_VARIABLE,
   ) {
     this.maxUnits = maxPayment === undefined ? undefined : toUnits(maxPayment, 'LD_E2E_MAX_PAYMENT');
   }
 
-  static fromEnv(env: NodeJS.ProcessEnv = process.env): SpendGuard {
-    const budget = env.LD_E2E_RUN_BUDGET?.trim();
-    return new SpendGuard(env.LD_E2E_MAX_PAYMENT?.trim() || undefined, budget ? parseBudget(budget) : undefined);
+  /** @param budgetVariable the variable the budget is read from; a refund run names its own */
+  static fromEnv(env: NodeJS.ProcessEnv = process.env, budgetVariable: string = RUN_BUDGET_VARIABLE): SpendGuard {
+    const budget = env[budgetVariable]?.trim();
+    return new SpendGuard(env.LD_E2E_MAX_PAYMENT?.trim() || undefined, budget ? parseBudget(budget, budgetVariable) : undefined, budgetVariable);
   }
 
   /** The cap for one asset: the configured one, else the asset's default, else the general one. */
@@ -93,9 +107,9 @@ export class SpendGuard {
     const spent = this.spentUnits.get(code) ?? 0n;
     if (this.budget) {
       const limit = this.budget.get(code);
-      if (limit === undefined) throw new SpendLimitError(`refusing to pay ${amount} ${code}: LD_E2E_RUN_BUDGET names no budget for ${code}`);
+      if (limit === undefined) throw new SpendLimitError(`refusing to pay ${amount} ${code}: ${this.budgetVariable} names no budget for ${code}`);
       if (spent + units > limit) {
-        throw new SpendLimitError(`refusing to pay ${amount} ${code}: the run has spent ${fromUnits(spent)} of its ${fromUnits(limit)} ${code} (LD_E2E_RUN_BUDGET)`);
+        throw new SpendLimitError(`refusing to pay ${amount} ${code}: the run has spent ${fromUnits(spent)} of its ${fromUnits(limit)} ${code} (${this.budgetVariable})`);
       }
     }
     this.spentUnits.set(code, spent + units);
@@ -119,6 +133,24 @@ export function spendGuard(): SpendGuard {
   return (processGuard ??= SpendGuard.fromEnv());
 }
 
+/**
+ * Puts this process under the refund budget, for a run that has refund cases: the guard is
+ * then read with LD_E2E_REFUND_RUN_BUDGET where that is set. Where it is not, nothing
+ * changes and the run is under LD_E2E_RUN_BUDGET.
+ *
+ * Before the first ledger is made, and so before anything else asks for the guard: every
+ * ledger keeps the guard it was made with, so a guard that exists is not swapped, booked or
+ * not; a second one beside it would be a second budget. Calling this later is a mistake in
+ * the caller and is refused. A run that is a process of its own does it in one step with
+ * its ledger (runner/run.ts, ledgerForRun()); a process that outlives a run (the MCP
+ * server) never calls it and keeps the one budget it started with.
+ */
+export function useRefundBudget(env: NodeJS.ProcessEnv = process.env): void {
+  if (!env[REFUND_RUN_BUDGET_VARIABLE]?.trim()) return;
+  if (processGuard) throw new Error('this process already has a spend guard, and its ledgers are charged to it: the refund budget has to be chosen before the first ledger is made');
+  processGuard = SpendGuard.fromEnv(env, REFUND_RUN_BUDGET_VARIABLE);
+}
+
 /** Tests only: forget the process guard, so the next use reads the environment again. */
 export function resetSpendGuard(): void {
   processGuard = undefined;
@@ -136,6 +168,8 @@ export class GuardedLedger implements Ledger {
   /** Neither spends from the treasury; present only when the inner ledger has them. */
   readonly unfundedAddress?: () => string;
   readonly requireDepositAuth?: (seed: string) => Promise<AccountSetResult>;
+  readonly requireDestinationTag?: (seed: string) => Promise<AccountSetResult>;
+  readonly removeTrustline?: (seed: string, asset: string) => Promise<AccountSetResult>;
   /** Asking for a grant spends nothing; what is paid under it passes pay(). */
   readonly authorize?: (seed: string, announce: (line: string) => void) => Promise<void>;
   readonly authorization?: (seed: string) => Promise<Authorization>;
@@ -149,6 +183,8 @@ export class GuardedLedger implements Ledger {
     if (inner.sweep) this.sweep = (seed, to) => inner.sweep!(seed, to);
     if (inner.unfundedAddress) this.unfundedAddress = () => inner.unfundedAddress!();
     if (inner.requireDepositAuth) this.requireDepositAuth = (seed) => inner.requireDepositAuth!(seed);
+    if (inner.requireDestinationTag) this.requireDestinationTag = (seed) => inner.requireDestinationTag!(seed);
+    if (inner.removeTrustline) this.removeTrustline = (seed, asset) => inner.removeTrustline!(seed, asset);
     if (inner.authorize) this.authorize = (seed, announce) => inner.authorize!(seed, announce);
     if (inner.authorization) this.authorization = (seed) => inner.authorization!(seed);
     if (inner.withdrawMissingIssuers) this.withdrawMissingIssuers = () => inner.withdrawMissingIssuers!();

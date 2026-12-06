@@ -1,14 +1,26 @@
 /**
- * The case catalogue — `docs/manual-tests/payment-status.md` in the core,
- * instantiated per plugin. Same IDs, same expectations; this file is the
- * machine-readable form the runner and the MCP server hand out.
+ * The case catalogue — `docs/manual-tests/payment-status.md` (PS) and
+ * `docs/manual-tests/refund.md` (RF) in the core, instantiated per plugin. Same IDs, same
+ * expectations; this file is the machine-readable form the runner and the MCP server hand out.
  */
 export type State = 'waiting' | 'partial' | 'wrong_asset' | 'settled' | 'expired';
+
+/** The catalogue's groups, by the prefix of a case id: payment status and refunds. */
+export const GROUPS = ['PS', 'RF'] as const;
+export type Group = (typeof GROUPS)[number];
+
+/** A case id of any group, as it stands at the start of a checklist line: `PS-05`, `RF-13`. */
+export const CASE_ID_PATTERN = `(?:${GROUPS.join('|')})-\\d{2}`;
+
+/** The group a case id belongs to; undefined for an id of no group. */
+export function groupOf(id: string): Group | undefined {
+  return GROUPS.find((group) => id.toUpperCase().startsWith(`${group}-`));
+}
 
 export interface CaseSpec {
   id: string;
   title: string;
-  asset: 'XRP' | 'USDC';
+  asset: 'XRP' | 'USDC' | 'RLUSD' | 'XAH';
   /** Human summary; the executable steps live in the runner once a driver exists. */
   summary: string;
   expects: string[];
@@ -33,9 +45,15 @@ export interface CaseSpec {
    * configuration says). A driver without them records the case as skipped: the
    * platform does not check the receiving account yet.
    */
-  needsDriver?: readonly ('offeredAssets' | 'accountFindings')[];
-  /** Ledger methods the case needs to put the receiving account in its state; skipped without them. */
-  needsLedger?: readonly ('unfundedAddress' | 'requireDepositAuth')[];
+  needsDriver?: readonly ('offeredAssets' | 'accountFindings' | RefundDriverMethod)[];
+  /** Ledger methods the case needs to put an account in its state; skipped without them. */
+  needsLedger?: readonly ('unfundedAddress' | 'requireDepositAuth' | 'requireDestinationTag' | 'removeTrustline')[];
+  /**
+   * The case plays the merchant: it pays a refund from the shop's receiving account, so the
+   * run has to hold that account's key. It does when it made the account itself; with
+   * `--receiving-account`, or on a chain without throwaway accounts, the case is skipped.
+   */
+  needsMerchant?: boolean;
   /**
    * The case sends a payment. A run with such a case lets the payer get what it needs before
    * the first order (Ledger.authorize: on Interledger the owner's grant), so no quote runs out
@@ -45,6 +63,12 @@ export interface CaseSpec {
 }
 
 export type PlatformName = 'prestashop' | 'shopware' | 'woocommerce' | 'magento';
+
+/** What a driver has to offer for the refund cases (drivers/driver.ts); a platform without them skips those cases. */
+export type RefundDriverMethod = 'receivedPayments' | 'refundPreview' | 'createRefund' | 'refundStatus' | 'cancelRefund' | 'attachRefundHash';
+
+/** What nearly every refund case does: list the payment, create the refund, read it. */
+const REFUND = ['receivedPayments', 'createRefund', 'refundStatus'] as const;
 
 /** Whether a case is for this platform. */
 export function appliesTo(spec: CaseSpec, platform: string): boolean {
@@ -85,6 +109,76 @@ export const CASES: readonly CaseSpec[] = [
   { id: 'PS-15', title: 'Deposit authorization on the receiving account', asset: 'XRP', needsDriver: ['offeredAssets', 'accountFindings'], needsLedger: ['requireDepositAuth'],
     summary: 'Point the shop at an account with trust lines and deposit authorization set; read the checkout and the configuration.',
     expects: ['the checkout offers every asset (pre-authorized senders may pay)', 'the configuration warns about deposit authorization, not blocking'] },
+  /*
+   * Refunds (core docs/manual-tests/refund.md). LedgerDirect never sends: "the merchant pays"
+   * means the harness signs the refund's own payment request from the shop's receiving account.
+   */
+  { id: 'RF-01', pays: true, needsMerchant: true, needsDriver: REFUND, title: 'A whole payment goes back', asset: 'XRP',
+    summary: 'Pay an order in full, refund everything to the sender with the confirmation, the merchant pays the request.',
+    expects: ['the request names the sender, the exact amount, an invoiceid and no dt', 'executed with the payment\'s hash, matched by reference, no deviation', 'booked once', 'the order shows as refunded'] },
+  { id: 'RF-02', pays: true, needsMerchant: true, needsDriver: [...REFUND, 'refundPreview'], title: 'Two partial refunds, and no third beyond the rest', asset: 'XRP',
+    summary: 'Refund a part and then the rest of a payment, paying each; then ask for the smallest unit more.',
+    expects: ['both are executed', 'after the first the platform shows a partial refund, after the second a full one', 'a third is refused with amount_exceeds_refundable'] },
+  { id: 'RF-03', pays: true, needsMerchant: true, needsDriver: [...REFUND, 'refundPreview'], title: 'What was paid in excess goes back', asset: 'XRP',
+    summary: 'Pay more than the order asks, return the surplus.',
+    expects: ['the amount is exactly the excess', 'more is refused with amount_exceeds_surplus', 'once executed the order is still paid'] },
+  { id: 'RF-04', pays: true, needsMerchant: true, needsIssuedAssets: 1, needsDriver: [...REFUND, 'refundPreview'], title: 'A payment in the wrong asset goes back as it came', asset: 'RLUSD',
+    summary: 'Pay an order quoted in a token with the native asset, return that payment.',
+    expects: ['the refund is in the delivered asset, purpose wrong_asset_return', 'an order refund of that payment is refused with purpose_not_allowed', 'the order\'s state does not change'] },
+  { id: 'RF-05', pays: true, needsIssuedAssets: 1, needsDriver: ['receivedPayments', 'refundPreview'], needsLedger: ['removeTrustline'], title: 'The customer no longer holds the trust line', asset: 'RLUSD',
+    summary: 'Pay an order in a token from an account of the case\'s own, remove its trust line, preview a refund.',
+    expects: ['refused with trustline_missing, naming currency and issuer', 'nothing is created'] },
+  { id: 'RF-06', pays: true, needsDriver: ['receivedPayments', 'refundPreview'], needsLedger: ['requireDestinationTag'], title: 'The sender requires a destination tag', asset: 'XRP',
+    summary: 'Pay from an account of the case\'s own, set RequireDest on it, preview a refund to the sender with the confirmation.',
+    expects: ['refused with sender_may_be_shared, reason requires_tag', 'the confirmation does not help'] },
+  { id: 'RF-07', pays: true, needsMerchant: true, needsDriver: [...REFUND, 'attachRefundHash'], title: 'Another amount is paid', asset: 'XRP',
+    summary: 'Create a refund, pay a little less to the same destination, then name that transaction on the refund.',
+    expects: ['before: the refund stays open with the finding amount_mismatch', 'after: executed, matched by attached, deviation amount', 'requested and delivered amount both show'] },
+  { id: 'RF-08', pays: true, needsDriver: ['receivedPayments', 'createRefund'], title: 'The same refund twice', asset: 'XRP',
+    summary: 'Create a refund; create a second one to the same destination, tag, asset and amount.',
+    expects: ['the second is refused with duplicate_open_refund'] },
+  { id: 'RF-09', pays: true, needsMerchant: true, needsDriver: REFUND, title: 'Xahau', asset: 'XAH',
+    summary: 'RF-01 on the Xahau testnet in XAH.',
+    expects: ['the request ends in network=XAHAUTESTNET', 'executed and booked as RF-01'] },
+  { id: 'RF-10', pays: true, needsDriver: ['receivedPayments', 'refundPreview'], title: 'The payment carried a source tag', asset: 'XRP',
+    summary: 'Pay with a SourceTag, preview a refund to the sender with the confirmation.',
+    expects: ['refused with sender_may_be_shared, reason source_tag', 'the tag is shown as a question to ask, and filled in nowhere'] },
+  { id: 'RF-11', pays: true, needsMerchant: true, needsDriver: REFUND, title: 'Address and tag', asset: 'XRP',
+    summary: 'Create a refund to another address with a tag typed twice; the merchant pays the request.',
+    expects: ['the request carries dt', 'executed only by a payment with that tag', 'no confirmation is asked for'] },
+  { id: 'RF-12', pays: true, needsMerchant: true, needsDriver: REFUND, title: 'The tag is left out when paying', asset: 'XRP',
+    summary: 'As RF-11, but pay the amount to the address without the tag.',
+    expects: ['the refund stays awaiting_execution with the finding tag_mismatch', 'nothing is booked'] },
+  { id: 'RF-13', pays: true, needsMerchant: true, needsDriver: [...REFUND, 'cancelRefund', 'attachRefundHash'], title: 'Paid after cancelling', asset: 'XRP',
+    summary: 'Create a refund, cancel it, pay its request; then name the transaction on the refund.',
+    expects: ['the finding after_cancel', 'after naming it: executed with the deviation after_cancel, and booked'] },
+  { id: 'RF-14', pays: true, needsMerchant: true, needsDriver: REFUND, title: 'Paid twice', asset: 'XRP',
+    summary: 'Create a refund and pay its request twice.',
+    expects: ['executed by the first payment', 'the second is the finding duplicate', 'booked once'] },
+  { id: 'RF-15', pays: true, needsMerchant: true, needsDriver: REFUND, title: 'Nobody is looking', asset: 'XRP',
+    summary: 'Create a refund, pay the request, ask for nothing; run the scheduled task.',
+    expects: ['executed and booked without any page being open'] },
+  { id: 'RF-16', pays: true, needsMerchant: true, needsDriver: [...REFUND, 'refundPreview', 'attachRefundHash'], title: 'Paid by hand before the refund existed', asset: 'XRP',
+    summary: 'Send the amount to the customer by hand, preview a refund, create it and name the earlier transaction.',
+    expects: ['the preview shows the earlier payment (paid_before)', 'after naming it: executed, matched by attached'] },
+  { id: 'RF-17', pays: true, needsMerchant: true, needsDriver: REFUND, title: 'Refunded, and the customer pays again', asset: 'XRP',
+    summary: 'Pay part of an order, refund that payment and execute it, then pay the missing part with the request read before the refund.',
+    expects: ['the order is not marked paid by itself', 'the new payment is shown to the merchant'] },
+  { id: 'RF-18', pays: true, needsMerchant: true, needsDriver: REFUND, title: 'A cancelled order that was paid', asset: 'XRP',
+    summary: 'Pay an order, cancel it, refund the payment.',
+    expects: ['the payment is listed and refundable although the order is cancelled'] },
+  { id: 'RF-19', pays: true, needsIssuedAssets: 1, needsDriver: ['receivedPayments', 'refundPreview'], title: 'The customer paid through the ledger\'s exchange', asset: 'RLUSD',
+    summary: 'Pay a token order by spending the native asset from an account without the trust line, preview a refund.',
+    expects: ['refused with trustline_missing', 'the notice paid_across_assets names the asset spent and the asset received'] },
+  { id: 'RF-20', pays: true, needsMerchant: true, needsDriver: REFUND, title: 'A named address without a tag', asset: 'XRP',
+    summary: 'Create a refund to another address without a tag, without the confirmation; then with it, and pay.',
+    expects: ['the first is refused with confirmation_required', 'the second is created, its request has no dt, and it is executed'] },
+  { id: 'RF-21', pays: true, needsMerchant: true, needsDriver: REFUND, title: 'The sender\'s own address, typed in', asset: 'XRP',
+    summary: 'Pay with a SourceTag; refund to a named address that is the sender\'s without a tag, then with the source tag as its tag.',
+    expects: ['the first is refused with sender_may_be_shared as in RF-10', 'the second is created and executed'] },
+  { id: 'RF-22', pays: true, needsDriver: ['receivedPayments', 'createRefund', 'cancelRefund'], title: 'A refund is under way and the customer opens the payment page', asset: 'XRP',
+    summary: 'Pay part of an order, create an order refund and leave it open, open the payment page; cancel the refund.',
+    expects: ['the page shows that a refund is in progress instead of asking for the rest', 'the status sends an open page away', 'after the refund is cancelled the page asks for payment again'] },
 ];
 
 export function findCase(id: string): CaseSpec | undefined {

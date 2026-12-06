@@ -21,10 +21,27 @@ export class RunAborted extends Error {}
  */
 export class CaseSkipped extends Error {}
 
+/** What the merchant is asked to pay: a refund's payment request, as the shop handed it out. */
+export interface MerchantPayment {
+  to: string;
+  /** The destination tag of the request; absent when it has none. Never filled in here. */
+  identifier?: string;
+  amount: string;
+  asset: string;
+  /** The refund's reference, as the request names it (`invoiceid`). */
+  invoiceId?: string;
+}
+
 export class CaseContext {
   readonly evidence: Evidence[] = [];
   readonly states: string[] = [];
 
+  /**
+   * @param merchantSeed the key of the shop's receiving account, when the run made that account
+   *     itself. With it a case can play the merchant, who pays a refund from the receiving
+   *     account; without it (an account named with --receiving-account, the shop's own on
+   *     Interledger) nobody here can sign for the merchant, and the refund cases are skipped.
+   */
   constructor(
     readonly driver: Driver,
     readonly ledger: Ledger,
@@ -32,7 +49,35 @@ export class CaseContext {
     readonly timeoutMs: number,
     readonly log: (line: string) => void,
     readonly shop: ShopConfig,
+    private readonly merchantSeed?: string,
   ) {}
+
+  /** Whether this run holds the key of the shop's receiving account. */
+  get playsMerchant(): boolean {
+    return this.merchantSeed !== undefined;
+  }
+
+  /** The customer's address: where a refund to the sender goes. */
+  get customerAccount(): string {
+    return this.ledger.addressOf(this.payerSeed);
+  }
+
+  /**
+   * The merchant signs a payment from the shop's receiving account, as a wallet would after
+   * scanning a refund's request: to the address, with the tag, the amount, the asset and the
+   * invoice id the caller read from the shop. Nothing is computed or filled in here.
+   *
+   * It passes the same spend guard as every payment, so a refund counts against the run's
+   * budget like the customer's payment before it.
+   */
+  async payAsMerchant(payment: MerchantPayment): Promise<PaymentResult> {
+    if (this.merchantSeed === undefined) throw new Error('this run does not hold the key of the shop\'s receiving account: nobody here can pay as the merchant');
+    const result = await this.ledger.pay({ seed: this.merchantSeed, to: payment.to, identifier: payment.identifier, amount: payment.amount, asset: payment.asset, invoiceId: payment.invoiceId });
+    this.evidence.push({ kind: 'tx', text: `merchant sent ${payment.amount} ${payment.asset}${payment.identifier === undefined ? ', no tag' : `, tag ${payment.identifier}`} → ${result.result}`, hash: result.hash, explorer: result.explorer });
+    this.log(`merchant paid ${payment.amount} ${payment.asset}: ${result.result} ${result.hash}`);
+    if (!result.validated) throw new Error(describeUnvalidated(result));
+    return result;
+  }
 
   /** The quoted asset and the wrong one for PS-04: the chain's two issued assets. */
   wrongAssetPair(): [string, string] {
@@ -74,8 +119,8 @@ export class CaseContext {
     return { order, page };
   }
 
-  async pay(page: PaymentPageView, amount: string, asset: string = page.asset, extra: { partial?: boolean } = {}): Promise<PaymentResult> {
-    const result = await this.ledger.pay({ seed: this.payerSeed, to: page.destinationAccount, identifier: page.paymentIdentifier, amount, asset, partial: extra.partial });
+  async pay(page: PaymentPageView, amount: string, asset: string = page.asset, extra: { partial?: boolean; sourceTag?: string } = {}): Promise<PaymentResult> {
+    const result = await this.ledger.pay({ seed: this.payerSeed, to: page.destinationAccount, identifier: page.paymentIdentifier, amount, asset, partial: extra.partial, sourceTag: extra.sourceTag });
     this.evidence.push({ kind: 'tx', text: `sent ${amount} ${asset} → ${result.result}`, hash: result.hash, explorer: result.explorer });
     this.log(`paid ${amount} ${asset}: ${result.result} ${result.hash}`);
     if (!result.validated) throw new Error(describeUnvalidated(result));

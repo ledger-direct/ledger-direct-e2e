@@ -1,11 +1,14 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { findCase } from '../cases/catalogue.js';
+import { CASE_ID_PATTERN, findCase } from '../cases/catalogue.js';
 import { markdownLines, type Report } from './report.js';
 
 const run = promisify(execFile);
 
 const SECTION = /^##+\s+manual end-to-end tests\s*$/im;
+
+/** A checklist line that starts with a case id of any of the catalogue's groups: `- [ ] PS-05 …`, `- [x] RF-13 …`. */
+const CHECKLIST_LINE = new RegExp(`^\\s*-\\s*\\[[ xX]\\]\\s*(${CASE_ID_PATTERN})\\b`);
 
 /**
  * Writes results into a pull request's "Manual end-to-end tests" section.
@@ -16,7 +19,8 @@ const SECTION = /^##+\s+manual end-to-end tests\s*$/im;
  * (`- [ ] PS-14 below the base reserve …`) is a check of its own and stays;
  * the report's line for that case is added next to it. Skipped cases are left out — a case
  * that does not exist on the platform is no open item. Free-text items, other sections and
- * everything else stay as they are, and a second run replaces its own lines rather than
+ * everything else stay as they are: a line of another section is never touched, also when it
+ * starts with a case ID, and a second run replaces its own lines rather than
  * appending. Runs as the caller's GitHub identity via gh.
  */
 export function mergeIntoBody(body: string, report: Report): { body: string; replaced: string[]; missing: string[] } {
@@ -32,9 +36,12 @@ export function mergeIntoBody(body: string, report: Report): { body: string; rep
     return { body: appended, replaced: [], missing: [] };
   }
   const headerLines = body.slice(0, sectionStart).split('\n').length - 1;
+  // The section's own lines, its sub-sections included; without a heading after it, to the end of the body.
+  const sectionEnd = findSectionBound(body, sectionStart);
+  const endLines = sectionEnd >= body.length ? Number.POSITIVE_INFINITY : body.slice(0, sectionEnd).split('\n').length - 1;
   const out = body.split('\n').flatMap((line, index) => {
-    if (index < headerLines) return [line];
-    const m = line.match(/^\s*-\s*\[[ xX]\]\s*(PS-\d{2})\b/);
+    if (index < headerLines || index >= endLines) return [line];
+    const m = line.match(CHECKLIST_LINE);
     if (!m) return [line];
     const id = m[1].toUpperCase();
     const ours = isHarnessLine(line.slice(m[0].length), id);
@@ -49,8 +56,8 @@ export function mergeIntoBody(body: string, report: Report): { body: string; rep
   let text = out.join('\n');
   if (missing.length > 0) {
     // Cases the PR did not list yet: add them at the end of the section.
-    const sectionEnd = findSectionEnd(text, text.search(SECTION));
-    text = text.slice(0, sectionEnd).trimEnd() + '\n' + missing.map((id) => lines.get(id)!).join('\n') + '\n\n' + text.slice(sectionEnd);
+    const insertAt = findSectionEnd(text, text.search(SECTION));
+    text = text.slice(0, insertAt).trimEnd() + '\n' + missing.map((id) => lines.get(id)!).join('\n') + '\n\n' + text.slice(insertAt);
   }
   return { body: text, replaced, missing };
 }
@@ -72,9 +79,24 @@ function isHarnessLine(rest: string, id: string): boolean {
   return after === '' || /^\s*[—–:-]/.test(after);
 }
 
+/**
+ * Where the section is over: the next heading of its own level or above. A deeper heading
+ * is a sub-section of it (cases grouped under "### Refunds" are still the section's).
+ * findSectionEnd() below is where a missing case is added: before the first heading of any
+ * level, so next to the section's own list and never beyond this bound.
+ */
+function findSectionBound(text: string, sectionStart: number): number {
+  const afterHeading = text.indexOf('\n', sectionStart) + 1;
+  if (afterHeading === 0) return text.length;
+  const level = text.slice(sectionStart).match(/^#+/)?.[0].length ?? 2;
+  const next = text.slice(afterHeading).search(new RegExp(`^#{1,${level}}\\s`, 'm'));
+  return next === -1 ? text.length : afterHeading + next;
+}
+
 function findSectionEnd(text: string, sectionStart: number): number {
   const afterHeading = text.indexOf('\n', sectionStart) + 1;
-  const next = text.slice(afterHeading).search(/^##+\s/m);
+  // Any heading, a single # too: what is added has to land inside findSectionBound(), or the next run does not find it.
+  const next = text.slice(afterHeading).search(/^#+\s/m);
   return next === -1 ? text.length : afterHeading + next;
 }
 

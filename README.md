@@ -48,6 +48,19 @@ whole catalogue, whatever has no runner recorded as skipped.
 
 `ld-e2e cases list` and `ld-e2e cases show PS-05` print the catalogue.
 
+### Refund cases
+
+The catalogue also carries the refund cases of the core, RF-01 to RF-22 (`docs/manual-tests/refund.md`
+there), with the same IDs. They are a group of their own, and `--cases refund` is the set of those
+that have a runner; `automated`, `testnet` and `nightly` are the payment cases and never contain one.
+
+A refund is paid by the merchant, from the shop's receiving account: LedgerDirect never sends. A run
+makes that account itself and so holds its key; the cases that pay a refund sign with it, exactly what
+the refund's payment request names (address, tag, amount, asset, invoice id). A run on an account
+somebody named (`--receiving-account`) holds no key for it and records those cases as skipped, and so
+does a run against a plugin whose driver has no refund methods. What the merchant pays counts against
+the run's budget like every payment.
+
 ## Quick start
 
 ```
@@ -285,6 +298,10 @@ and the MCP tools alike (`src/chains/spend.ts`, wrapped around every ledger `led
 - `LD_E2E_RUN_BUDGET`, e.g. `XRP=15,RLUSD=5,USDC=5`, caps the sum per process and asset — per run for
   the CLI, per server start for MCP. Unset, there is no budget. Once set, an asset it does not name
   gets nothing.
+- `LD_E2E_REFUND_RUN_BUDGET`, in the same form, is the budget of an `ld-e2e run` that has refund
+  cases: each of them pays twice, the customer and then the merchant. Unset, such a run is under
+  `LD_E2E_RUN_BUDGET` like any other. The MCP server does not read it: it has one budget from its
+  start, and `run_cases` charges every run to that one, refund cases included.
 
 A payment counts when it is about to be signed, the catalogue's deliberate wrong ones included.
 Crossing a limit is an error: the case fails, the wallet keeps its funds. The report carries what

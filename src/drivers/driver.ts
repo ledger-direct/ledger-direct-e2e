@@ -92,6 +92,94 @@ export interface StatusPayload {
 }
 
 /**
+ * A refund as a user of the back office asks for it. Amounts and tags are text, as typed: the
+ * plugins hand them to the core unchanged and refuse a number.
+ */
+export interface RefundAsk {
+  /** The hash of the payment that goes back. A refund always belongs to one incoming payment. */
+  sourceHash: string;
+  purpose: 'order_refund' | 'surplus_return' | 'wrong_asset_return';
+  /** In the payment's asset, as a decimal; absent together with `everything`. */
+  amount?: string;
+  /** All that is left of the payment for this purpose. */
+  everything?: boolean;
+  /** An address the customer named, with its tag typed twice (step 1b); absent: back to the sender. */
+  destination?: string;
+  destinationTag?: string;
+  destinationTagRepeat?: string;
+  /** The merchant vouches that the address is the customer's own wallet. */
+  ownWalletConfirmed?: boolean;
+  reason?: string;
+}
+
+/** One thing the core says about a refund request: a refusal when `blocks`, advice otherwise. */
+export interface RefundNotice {
+  code: string;
+  blocks: boolean;
+  context: Record<string, unknown>;
+}
+
+/** What a request would do, as of now; nothing is stored for it. */
+export interface RefundPreviewView {
+  allowed: boolean;
+  notices: RefundNotice[];
+  /** The tokens the refund would ask for, as a decimal; null when the request names no usable amount. */
+  amount: string | null;
+  destination: string | null;
+  destinationTag: string | null;
+}
+
+/** A transaction of the paying account that concerns a refund and is not its execution. */
+export interface RefundFinding {
+  code: string;
+  hash: string;
+}
+
+/**
+ * A refund as the shop reports it: the core's status payload, the same in every plugin, and
+ * beside it the payment request the merchant signs.
+ */
+export interface RefundView {
+  id: string;
+  status: 'awaiting_execution' | 'executed' | 'cancelled';
+  purpose: string;
+  /** What the refund asks for, as a decimal in the asset's units. */
+  amount: string;
+  asset: { native: boolean; currency: string; issuer: string | null };
+  destination: string;
+  destinationTag: string | null;
+  /** The refund's reference, 64 hex digits: the `invoiceid` of its request. */
+  reference: string;
+  /** The account the request asks to pay from: the shop's receiving account of the source payment. */
+  payingAccount: string;
+  /** What a wallet opens and a QR code encodes; null once the refund no longer awaits execution. */
+  paymentUri: string | null;
+  execution: { hash: string; deliveredAmount: string | null; matchedBy: string; deviations: string[] } | null;
+  /** Unix time at which the platform took note of the execution; null while it has not. */
+  bookedAt: number | null;
+  bookingNote: string | null;
+  findings: RefundFinding[];
+}
+
+/** One payment an order received, and what of it can still go back. */
+export interface ReceivedPaymentView {
+  hash: string;
+  sender: string;
+  /** What arrived, as a decimal, and in which asset as the shop names it. */
+  amount: string;
+  asset: string;
+  /** False for a payment in another asset than the order was quoted in. */
+  quotedAsset: boolean;
+  /** Per purpose that is possible right now, the most a new refund may ask for. */
+  limits: Record<string, string>;
+  /** The ids of the refunds of this payment, oldest first. */
+  refundIds: string[];
+}
+
+/** A refund the core accepted, or the reasons it gave for refusing. */
+export type RefundAnswer = { refund: RefundView; refused?: undefined } | { refund?: undefined; refused: RefundNotice[] };
+
+/**
  * The platform's API for a front end that is not its storefront — what a
  * headless shop polls instead of the storefront's routes. Raw answers, status
  * and body, because PS-12 asserts refusals as much as payloads.
@@ -143,6 +231,27 @@ export interface Driver {
    * (PS-13…15). Absent like offeredAssets().
    */
   accountFindings?(chain: string): Promise<AccountFinding[]>;
+  /*
+   * Refunds (the RF cases), over whatever the platform's back office uses: Shopware's admin
+   * API. All optional; a platform without them skips those cases. Every one of them acts as a
+   * user of the back office: a refund names who created it, and a caller that is no user is
+   * refused by the plugin.
+   */
+  /** The payments the order received on its LedgerDirect payment, newest first, from the shop's own tables. */
+  receivedPayments?(order: PlacedOrder): Promise<ReceivedPaymentView[]>;
+  /** What the request would do. Asks the ledger; stores nothing. */
+  refundPreview?(order: PlacedOrder, ask: RefundAsk): Promise<RefundPreviewView>;
+  /** Creates the refund, awaiting execution, or says why not. */
+  createRefund?(order: PlacedOrder, ask: RefundAsk): Promise<RefundAnswer>;
+  /**
+   * The refund after the shop looked at the ledger for its payment. `sync` says what that look
+   * was: `synced`, `throttled` (the account was read seconds ago) or `failed`.
+   */
+  refundStatus?(refundId: string): Promise<{ refund: RefundView; sync: string }>;
+  /** Withdraws the refund; `outcome` is `cancelled`, `executed`, `not_verified` or `conflict`. */
+  cancelRefund?(refundId: string): Promise<{ refund: RefundView; outcome: string }>;
+  /** Names the transaction that paid the refund, one the shop did not recognise by itself. */
+  attachRefundHash?(refundId: string, hash: string): Promise<RefundAnswer>;
   /** Whatever settles orders without a browser: cron URL, scheduled task, WP-cron. Returns what it answered. */
   safetyNet(): Promise<unknown>;
   /**
