@@ -1,11 +1,12 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import type { AccountFinding, Driver, HeadlessApi, OrderOptions, PaymentPageView, PlacedOrder, Product, ShopConfig, StatusPayload } from './driver.js';
+import type { AccountFinding, Driver, HeadlessApi, OrderOptions, PaymentPageView, PlacedOrder, Product, ReceivedPaymentView, RefundAnswer, RefundAsk, RefundPreviewView, RefundView, ShopConfig, StatusPayload } from './driver.js';
 import { INTERLEDGER_ASSETS } from '../chains/interledger/assets.js';
 import { httpFetch } from '../http.js';
 import { orderChain } from './chains.js';
-import { readPaymentPage } from './page.js';
+import { readPaymentPage, readRefundNotice } from './page.js';
+import { readNotices, readPreview, readRefundRecord, readRefundView, RefundPayloadError } from './refund.js';
 import { CaseSkipped } from '../runner/context.js';
 
 const run = promisify(execFile);
@@ -60,6 +61,85 @@ const ASSETS_BY_CHAIN: Record<string, string[]> = { XRPL: ['XRP', ...TOGGLED_ASS
 
 const capitalise = (word: string): string => word.charAt(0).toUpperCase() + word.slice(1).toLowerCase();
 
+const REFUND_ROUTES = '/api/_action/ledger-direct';
+
+/**
+ * The list of an order's received payments as the plugin's admin route answers it
+ * (`GET /api/_action/ledger-direct/order/{orderId}/payments`): one entry per order
+ * transaction with a payment record, each with its payments, and since the refund routes
+ * each payment with what can still go back and its refunds. A refund is listed as the refund
+ * routes answer one, `{ refund, paymentUri }`; the list of the first refund routes had the
+ * bare payload there, and that is still read.
+ *
+ * Returns the payments of all of the order's transactions, newest first within each, and for
+ * every payment the order transaction it arrived on: a refund is created for that transaction.
+ */
+export function readShopwareReceivedPayments(raw: unknown): { payments: ReceivedPaymentView[]; transactionByHash: Map<string, string> } {
+  const fail = (field: string, expected: string): never => { throw new RefundPayloadError(field, expected); };
+  const transactions = (raw as { transactions?: unknown } | null)?.transactions;
+  if (!Array.isArray(transactions)) return fail('transactions', 'a list');
+  const payments: ReceivedPaymentView[] = [];
+  const transactionByHash = new Map<string, string>();
+  transactions.forEach((entry, t) => {
+    const transaction = entry as { orderTransactionId?: unknown; refundsUnreadable?: unknown; payments?: unknown };
+    if (typeof transaction.orderTransactionId !== 'string') return fail(`transactions[${t}].orderTransactionId`, 'a text');
+    const orderTransactionId = transaction.orderTransactionId;
+    if (transaction.refundsUnreadable === true) throw new Error('Shopware: the shop could not read its refund table for this order');
+    if (!Array.isArray(transaction.payments)) return fail(`transactions[${t}].payments`, 'a list');
+    transaction.payments.forEach((row, p) => {
+      const at = `transactions[${t}].payments[${p}]`;
+      const payment = row as { hash?: unknown; sender?: unknown; quotedAsset?: unknown; amount?: { value?: unknown; asset?: unknown }; refunds?: unknown };
+      if (typeof payment.hash !== 'string' || payment.hash === '') return fail(`${at}.hash`, 'a text');
+      const hash = payment.hash;
+      if (typeof payment.sender !== 'string') return fail(`${at}.sender`, 'a text');
+      if (typeof payment.quotedAsset !== 'boolean') return fail(`${at}.quotedAsset`, 'a boolean');
+      if (typeof payment.amount?.value !== 'string' || typeof payment.amount.asset !== 'string') return fail(`${at}.amount`, 'a value and an asset');
+      // A plugin from before the refund routes lists payments without this; the key is there from then on.
+      if (!('refunds' in payment)) throw new CaseSkipped('the plugin lists no refunds with the received payments (needs the refund routes)');
+      // Null where the core does not count the payment: nothing of it can go back.
+      const refunds = payment.refunds as { limits?: unknown; requests?: unknown } | null;
+      const limits: Record<string, string> = {};
+      if (refunds !== null) {
+        if (typeof refunds.limits !== 'object' || refunds.limits === null) return fail(`${at}.refunds.limits`, 'an object');
+        for (const [purpose, limit] of Object.entries(refunds.limits)) {
+          if (typeof limit !== 'string') return fail(`${at}.refunds.limits.${purpose}`, 'a decimal as text');
+          limits[purpose] = limit;
+        }
+        if (!Array.isArray(refunds.requests)) return fail(`${at}.refunds.requests`, 'a list');
+      }
+      payments.push({
+        hash,
+        sender: payment.sender,
+        amount: payment.amount.value,
+        asset: payment.amount.asset,
+        quotedAsset: payment.quotedAsset,
+        limits,
+        refunds: refunds === null ? [] : (refunds.requests as unknown[]).map(readListedRefund),
+      });
+      transactionByHash.set(hash, orderTransactionId);
+    });
+  });
+  return { payments, transactionByHash };
+}
+
+/** A refund in the list: with its payment request beside it, or, from the first refund routes, the payload alone. */
+function readListedRefund(raw: unknown): ReceivedPaymentView['refunds'][number] {
+  return typeof raw === 'object' && raw !== null && 'refund' in raw ? readRefundView(raw) : readRefundRecord(raw);
+}
+
+/** The body of the preview and the create route: what was asked, as text, and nothing that was not. */
+export function refundAskBody(orderTransactionId: string, ask: RefundAsk): Record<string, string | boolean> {
+  const body: Record<string, string | boolean> = { orderTransactionId, sourceHash: ask.sourceHash, purpose: ask.purpose };
+  for (const field of ['amount', 'destination', 'destinationTag', 'destinationTagRepeat', 'reason'] as const) {
+    if (ask[field] !== undefined) body[field] = ask[field];
+  }
+  // A yes is sent as a JSON boolean; a no is left out, which the routes read as no.
+  for (const flag of ['everything', 'ownWalletConfirmed'] as const) {
+    if (ask[flag] === true) body[flag] = true;
+  }
+  return body;
+}
+
 const CONFIG_PREFIX = 'LedgerDirect.config.';
 const SCHEDULED_TASK = 'ledger_direct.settle_open_transactions';
 
@@ -80,6 +160,8 @@ export class ShopwareDriver implements Driver {
   private storefrontUrl?: string;
   private domain?: { url: string; salesChannelId: string };
   private testProductId?: string;
+  /** Per order: the order transaction each received payment arrived on, from the last list read. */
+  private readonly transactionOf = new Map<string, Map<string, string>>();
 
   constructor(private readonly options: ShopwareOptions) {}
 
@@ -241,6 +323,96 @@ export class ShopwareDriver implements Driver {
     await this.admin('POST', `/api/_action/order_transaction/${transactionId}/state/cancel`, {});
   }
 
+  /*
+   * Refunds, over the plugin's admin routes (`/api/_action/ledger-direct/refund…`), as the
+   * user the driver logs in with: a refund names who created it, and the routes refuse a
+   * caller that is no user (an integration's key) with 403 `user_required`.
+   */
+
+  async receivedPayments(order: PlacedOrder, options: { refresh?: boolean } = {}): Promise<ReceivedPaymentView[]> {
+    const path = `${REFUND_ROUTES}/order/${order.id}/payments${options.refresh ? '/refresh' : ''}`;
+    const answer = await this.refundRoute(options.refresh ? 'POST' : 'GET', path, undefined, 'listing the received payments');
+    if (answer.status !== 200) throw this.unexpected('listing the received payments', answer);
+    // A refresh that could not read the ledger answers the list from before; a case must not take that for "nothing arrived".
+    if (options.refresh && (answer.body as { sync?: unknown }).sync === 'failed') throw new Error('Shopware: the shop could not read the ledger for the refresh; the list may lack payments');
+    const { payments, transactionByHash } = readShopwareReceivedPayments(answer.body);
+    this.transactionOf.set(order.id, transactionByHash);
+    return payments;
+  }
+
+  async refundPreview(order: PlacedOrder, ask: RefundAsk): Promise<RefundPreviewView> {
+    const answer = await this.refundRoute('POST', `${REFUND_ROUTES}/refund/preview`, refundAskBody(await this.transactionFor(order, ask.sourceHash), ask), 'previewing the refund');
+    if (answer.status !== 200) throw this.unexpected('previewing the refund', answer);
+    return readPreview((answer.body as { preview?: unknown }).preview);
+  }
+
+  async createRefund(order: PlacedOrder, ask: RefundAsk): Promise<RefundAnswer> {
+    const answer = await this.refundRoute('POST', `${REFUND_ROUTES}/refund`, refundAskBody(await this.transactionFor(order, ask.sourceHash), ask), 'creating the refund');
+    return this.refundOrRefusal('creating the refund', answer, 201);
+  }
+
+  async refundStatus(refundId: string): Promise<{ refund: RefundView; sync: string }> {
+    const answer = await this.refundRoute('GET', `${REFUND_ROUTES}/refund/${refundId}`, undefined, 'reading the refund');
+    if (answer.status !== 200) throw this.unexpected('reading the refund', answer);
+    const sync = (answer.body as { sync?: unknown }).sync;
+    if (typeof sync !== 'string') throw new RefundPayloadError('sync', 'a text');
+    return { refund: readRefundView(answer.body), sync };
+  }
+
+  async cancelRefund(refundId: string): Promise<{ refund: RefundView; outcome: string }> {
+    const answer = await this.refundRoute('POST', `${REFUND_ROUTES}/refund/${refundId}/cancel`, {}, 'cancelling the refund');
+    if (answer.status !== 200) throw this.unexpected('cancelling the refund', answer);
+    const outcome = (answer.body as { outcome?: unknown }).outcome;
+    if (typeof outcome !== 'string') throw new RefundPayloadError('outcome', 'a text');
+    return { refund: readRefundView(answer.body), outcome };
+  }
+
+  async attachRefundHash(refundId: string, hash: string): Promise<RefundAnswer> {
+    const answer = await this.refundRoute('POST', `${REFUND_ROUTES}/refund/${refundId}/attach`, { hash }, 'naming the transaction');
+    return this.refundOrRefusal('naming the transaction', answer, 200);
+  }
+
+  /** The storefront's payment page of the order, read for the notice that stands in for the payment request. */
+  async refundNotice(order: PlacedOrder): Promise<'open' | 'executed' | null> {
+    const response = await httpFetch(this.pageUrl(order), { redirect: 'manual' });
+    return response.status === 200 ? readRefundNotice(await response.text()) : null;
+  }
+
+  /** The order transaction a received payment arrived on; the list is read when it is not known yet. */
+  private async transactionFor(order: PlacedOrder, sourceHash: string): Promise<string> {
+    const known = this.transactionOf.get(order.id)?.get(sourceHash);
+    if (known) return known;
+    await this.receivedPayments(order);
+    const found = this.transactionOf.get(order.id)?.get(sourceHash);
+    if (!found) throw new Error(`Shopware: order ${order.reference} has no received payment ${sourceHash}`);
+    return found;
+  }
+
+  /** The created or executed refund, or the core's reasons for refusing (422 `refund_refused`). */
+  private refundOrRefusal(what: string, answer: { status: number; body: unknown }, success: number): RefundAnswer {
+    if (answer.status === success) return { refund: readRefundView(answer.body) };
+    const body = answer.body as { error?: unknown; notices?: unknown } | null;
+    if (answer.status === 422 && body?.error === 'refund_refused') return { refused: readNotices(body.notices) };
+    throw this.unexpected(what, answer);
+  }
+
+  /**
+   * One of the plugin's refund routes. A 404 that is not the route's own answer (those carry
+   * `error`) means the plugin has no such route: the case is skipped, not failed.
+   */
+  private async refundRoute(method: string, path: string, body: unknown, what: string): Promise<{ status: number; body: unknown }> {
+    const answer = await this.adminRaw(method, path, body);
+    const own = typeof answer.body === 'object' && answer.body !== null && 'error' in answer.body;
+    if ((answer.status === 404 || answer.status === 405) && !own) throw new CaseSkipped(`the plugin has no route for ${what} (needs the refund routes)`);
+    return answer;
+  }
+
+  private unexpected(what: string, answer: { status: number; body: unknown }): Error {
+    const body = answer.body as { error?: unknown; field?: unknown } | null;
+    const reason = typeof body?.error === 'string' ? `${body.error}${typeof body.field === 'string' ? ` (${body.field})` : ''}` : JSON.stringify(answer.body).slice(0, 300);
+    return new Error(`Shopware: ${what} answered ${answer.status}: ${reason}`);
+  }
+
   /** The scheduled task, run once regardless of its schedule — Shopware's cron. */
   async safetyNet(): Promise<unknown> {
     const container = this.options.container ?? 'shopware6_672-shopware-1';
@@ -344,7 +516,7 @@ export class ShopwareDriver implements Driver {
     return {
       id_order: order.id,
       reference: o.orderNumber,
-      state: { name: state, is_paid: state === 'paid', is_incomplete: state === 'paid_partially', is_awaiting: ['open', 'unconfirmed', 'in_progress'].includes(state) },
+      state: { name: state, is_paid: state === 'paid', is_incomplete: state === 'paid_partially', is_awaiting: ['open', 'unconfirmed', 'in_progress'].includes(state), is_refunded: state === 'refunded', is_refunded_partially: state === 'refunded_partially' },
       // One transaction per order; its custom field is the payment record.
       payments: intent?.hash ? [{ transaction_id: intent.hash }] : [],
       total_paid_real: state === 'paid' ? 'paid' : 'open',
@@ -448,7 +620,14 @@ export class ShopwareDriver implements Driver {
     return { body: text ? JSON.parse(text) : null, headers: response.headers };
   }
 
-  private async admin(method: string, path: string, body?: unknown, retry = true): Promise<unknown> {
+  private async admin(method: string, path: string, body?: unknown): Promise<unknown> {
+    const answer = await this.adminRaw(method, path, body);
+    if (answer.status < 200 || answer.status >= 300) throw new Error(`Shopware admin-api ${method} ${path} answered ${answer.status}: ${answer.text.slice(0, 300)}`);
+    return answer.body;
+  }
+
+  /** The admin API's answer whatever its status, for a route whose refusals are answers too. */
+  private async adminRaw(method: string, path: string, body?: unknown, retry = true): Promise<{ status: number; body: unknown; text: string }> {
     const token = await this.token();
     const response = await httpFetch(`${this.options.baseUrl}${path}`, {
       method,
@@ -459,10 +638,16 @@ export class ShopwareDriver implements Driver {
     if (response.status === 401 && retry) {
       // The access token lives ten minutes; a case that waits longer (PS-10) outlives it.
       this.adminToken = undefined;
-      return this.admin(method, path, body, false);
+      return this.adminRaw(method, path, body, false);
     }
-    if (!response.ok) throw new Error(`Shopware admin-api ${method} ${path} answered ${response.status}: ${text.slice(0, 300)}`);
-    return text ? JSON.parse(text) : null;
+    let parsed: unknown = null;
+    try {
+      parsed = text ? JSON.parse(text) : null;
+    } catch {
+      // An answer that is no JSON (an error page) is kept as its text.
+      parsed = null;
+    }
+    return { status: response.status, body: parsed, text };
   }
 
   private async token(): Promise<string> {

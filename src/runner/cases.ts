@@ -2,6 +2,7 @@ import { halfOf, isAmount } from '../amounts.js';
 import { readPlatformState } from '../drivers/platform.js';
 import { httpFetch } from '../http.js';
 import { CaseContext, RunAborted, sleep } from './context.js';
+import { REFUND_RUNNERS } from './refund-cases.js';
 import { refusalLeaks } from './refusal.js';
 import type { AccountFinding, StatusPayload } from '../drivers/driver.js';
 
@@ -416,3 +417,6 @@ RUNNERS['PS-15'] = async (ctx) => {
     });
   });
 };
+
+// The refund cases (RF) have a file of their own; one record holds every runner.
+Object.assign(RUNNERS, REFUND_RUNNERS);
