@@ -337,7 +337,7 @@ export class RefundShop {
         const away = closed ? 'http://shop.invalid/order' : 'http://shop.invalid/pay';
         let answer: Pick<StatusPayload, 'state' | 'amount_paid' | 'shortfall' | 'redirect'> & { refund: StatusPayload['refund'] };
         if (hold !== undefined && shop.faults.has('hold-as-waiting')) {
-          // A plugin on core 0.13, which knows no hold: the quote alone, without a sum, and sent away.
+          // The answer before core 0.14 (schema 1, below): the quote alone, without a sum, and sent away.
           answer = { state: 'waiting', amount_paid: null, shortfall: null, refund: null, redirect: away };
         } else if (hold !== undefined) {
           // A hold is passed first: whatever arrived, the order is `refund`, and nothing is asked for.
@@ -361,8 +361,9 @@ export class RefundShop {
         }
         // The core's keys in its order, then what the plugin appends.
         const { redirect, refund, ...fields } = answer;
-        const schema1 = shop.faults.has('schema-1-with-refund-key') || shop.faults.has('schema-1-refund-state');
-        const keepsKey = !shop.faults.has('schema-1-refund-state') && !shop.faults.has('schema-2-without-refund');
+        const before014 = shop.faults.has('hold-as-waiting');
+        const schema1 = before014 || shop.faults.has('schema-1-with-refund-key') || shop.faults.has('schema-1-refund-state');
+        const keepsKey = !before014 && !shop.faults.has('schema-1-refund-state') && !shop.faults.has('schema-2-without-refund');
         return {
           schema_version: schema1 ? 1 : 2,
           state: fields.state,
