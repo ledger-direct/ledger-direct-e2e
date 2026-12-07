@@ -1,4 +1,4 @@
-import type { Authorization, Balances, ChainAsset, FreshAccount, IncomingPayment, Ledger, PaymentRequest, PaymentResult } from '../chain.js';
+import { refuseXrplOnlyFields, type Authorization, type Balances, type ChainAsset, type FreshAccount, type IncomingPayment, type Ledger, type PaymentRequest, type PaymentResult } from '../chain.js';
 import { describeUrl } from '../../http.js';
 import { INTERLEDGER_ASSETS } from './assets.js';
 import { type AccessToken, type Amount, fromScale, OpenPaymentsClient, OpenPaymentsError, type OutgoingPayment, type PendingGrant, readReceivedAmount, readWalletAddress, toScale, type WalletAddress } from './client.js';
@@ -290,6 +290,7 @@ export class InterledgerLedger implements Ledger {
   }
 
   async pay(request: PaymentRequest): Promise<PaymentResult> {
+    refuseXrplOnlyFields(this.chain, request);
     if (!/^https:\/\//.test(request.to)) throw new Error('an Interledger payment goes to an incoming payment\'s URL, as the payment page shows it');
     const before = await readReceivedAmount(request.to);
     if (before.assetCode.toUpperCase() !== request.asset.toUpperCase()) {

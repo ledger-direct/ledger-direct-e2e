@@ -38,6 +38,27 @@ export interface PaymentRequest {
   amount: string;
   asset: string;
   partial?: boolean;
+  /**
+   * XRPL protocol only: the `SourceTag` on the payment, as a decimal string. An account many
+   * customers share names its customer this way; a refund to such a sender must not go back
+   * without a tag (RF-10).
+   */
+  sourceTag?: string;
+  /**
+   * XRPL protocol only: the payment's `InvoiceID`, 64 hex digits. A refund's payment request
+   * carries the refund's reference as `invoiceid`, and a wallet copies it into this field.
+   */
+  invoiceId?: string;
+}
+
+/**
+ * A chain without these fields refuses a request that names one: sending the payment
+ * without it would look like success and test nothing.
+ */
+export function refuseXrplOnlyFields(chain: ChainId, request: PaymentRequest): void {
+  for (const field of ['sourceTag', 'invoiceId'] as const) {
+    if (request[field] !== undefined) throw new Error(`${chain}: a payment has no ${field}; that field exists on the XRP Ledger and Xahau only`);
+  }
 }
 
 export interface PaymentResult {
@@ -185,6 +206,18 @@ export interface Ledger {
    * pre-authorized senders can pay it. XRPL protocol only; not a payment, not charged.
    */
   requireDepositAuth?(seed: string): Promise<AccountSetResult>;
+  /**
+   * Sets `RequireDest` on the account of `seed` (RF-06): from then on the ledger refuses a
+   * payment to it without a destination tag. XRPL protocol only. For a case's own throwaway
+   * account, never the treasury: every run pays from that one.
+   */
+  requireDestinationTag?(seed: string): Promise<AccountSetResult>;
+  /**
+   * Gives up the trust line of the account of `seed` to an issued asset (RF-05). The ledger
+   * deletes the line only when its balance is zero; whether it is gone shows in balances().
+   * XRPL protocol only, and for a case's own throwaway account.
+   */
+  removeTrustline?(seed: string, asset: string): Promise<AccountSetResult>;
   /** Payments that arrived at `address`, newest first; with `identifier`, only those carrying it. */
   incoming(address: string, options?: { identifier?: string; limit?: number }): Promise<IncomingPayment[]>;
   explorerUrl(hash: string): string;

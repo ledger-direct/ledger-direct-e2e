@@ -213,16 +213,16 @@ export function createServer(options: { session?: ShopSession } = {}): McpServer
 
   server.registerTool('list_cases', {
     title: 'List cases',
-    description: 'The payment-status case catalogue PS-01…PS-15 with what each case proves.',
+    description: 'The case catalogue, payment status (PS) and refunds (RF), with what each case proves.',
     inputSchema: {},
   }, async () => text(CASES));
 
   server.registerTool('run_cases', {
     title: 'Run cases',
-    description: 'Starts catalogue cases against a shop on the testnet (fresh receiving account, JSON report) as a background job and returns its id at once — a run takes minutes. Poll it with job_status.',
+    description: 'Starts catalogue cases against a shop on the testnet (fresh receiving account, JSON report) as a background job and returns its id at once — a run takes minutes. Poll it with job_status. Every run is charged to this server\'s one budget (LD_E2E_RUN_BUDGET, since the server started), refund cases included: LD_E2E_REFUND_RUN_BUDGET is for `ld-e2e run`.',
     inputSchema: {
       target: targetSchema,
-      cases: z.string().default('automated').describe('comma-separated IDs, "automated" (every runner but the nightly-only cases), "testnet" (every runner but the long waits: automated plus PS-04), "nightly" (every runner) or "all" (the catalogue)'),
+      cases: z.string().default('automated').describe('comma-separated IDs, or a set of the payment cases: "automated" (every runner but the nightly-only cases), "testnet" (every runner but the long waits: automated plus PS-04), "nightly" (every runner); "refund" (the refund cases); or "all" (the catalogue)'),
       chain: chainSchema,
       report: z.string().default('out/report.json'),
     },
@@ -234,6 +234,7 @@ export function createServer(options: { session?: ShopSession } = {}): McpServer
     jobs.set(jobId, job);
     void runCases({
       driver: session.driver(target),
+      // ledgerFor(), not ledgerForRun(): this server has one guard from its start, for every tool and every run.
       ledger: ledgerFor(chain),
       baseUrl: session.shop(target).baseUrl,
       caseIds: ids,

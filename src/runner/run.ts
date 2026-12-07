@@ -1,8 +1,8 @@
-import { appliesTo, CASES, findCase } from '../cases/catalogue.js';
+import { appliesTo, CASES, findCase, groupOf } from '../cases/catalogue.js';
 import type { Ledger, WithdrawnAsset } from '../chains/chain.js';
 import { warn } from '../chains/xrpl/reset.js';
-import { isAccountOf, treasurySeedVariable } from '../chains/index.js';
-import { spendGuard } from '../chains/spend.js';
+import { isAccountOf, ledgerFor, treasurySeedVariable } from '../chains/index.js';
+import { spendGuard, useRefundBudget } from '../chains/spend.js';
 import { requireSeed } from '../config.js';
 import type { Driver, ShopConfig } from '../drivers/driver.js';
 import type { CaseResult, Report } from '../report/report.js';
@@ -30,6 +30,25 @@ export interface RunOptions {
   log: (line: string) => void;
 }
 
+/**
+ * The ledger for a run that is a process of its own (`ld-e2e run`): made under the refund
+ * budget when the selection has a refund case, under the run's budget otherwise.
+ *
+ * Choosing the budget and making the ledger are one step on purpose. The guard is fixed
+ * with the first ledger a process makes, and every ledger keeps the guard it was made with:
+ * a budget chosen afterwards would leave earlier ledgers on the other one. So a process
+ * that already has a guard is refused a refund budget (useRefundBudget()), whether or not
+ * anything was booked.
+ *
+ * Not for a process that outlives a run. The MCP server has one guard from its start, for
+ * every tool and every run: its `run_cases` makes its ledger with ledgerFor() and stays
+ * under the server's budget, refund cases included.
+ */
+export function ledgerForRun(chain: string, caseIds: readonly string[]): Ledger {
+  if (caseIds.some((id) => groupOf(id) === 'RF')) useRefundBudget();
+  return ledgerFor(chain);
+}
+
 export async function runCases(options: RunOptions): Promise<Report> {
   const ledger = options.ledger;
   const startedAt = new Date().toISOString();
@@ -52,8 +71,16 @@ export async function runCases(options: RunOptions): Promise<Report> {
       const why = withdrawn.length > 0 ? ` (withdrawn after a testnet reset: ${withdrawn.map((a) => a.code).join(', ')})` : '';
       return skip(`needs ${spec.needsIssuedAssets} issued assets on ${ledger.chain}, which has ${issued}${why}`);
     }
+    // Known before any account is made: who names the receiving account does not hand over its key.
+    if (spec.needsMerchant && (options.receivingAccount !== undefined || ledger.makesAccounts === false)) {
+      return skip(`needs the key of the shop's receiving account, which pays the refund: run without --receiving-account${ledger.makesAccounts === false ? ` (${ledger.chain} has no throwaway accounts)` : ''}`);
+    }
     const driverMissing = (spec.needsDriver ?? []).filter((m) => typeof options.driver[m] !== 'function');
-    if (driverMissing.length > 0) return skip(`the ${options.driver.name} driver cannot read ${driverMissing.join(', ')} yet (the plugin does not check the receiving account)`);
+    if (driverMissing.length > 0) {
+      return skip(groupOf(id) === 'RF'
+        ? `the ${options.driver.name} driver has no ${driverMissing.join(', ')} yet (refunds are not automated for this plugin)`
+        : `the ${options.driver.name} driver cannot read ${driverMissing.join(', ')} yet (the plugin does not check the receiving account)`);
+    }
     const ledgerMissing = (spec.needsLedger ?? []).filter((m) => typeof ledger[m] !== 'function');
     if (ledgerMissing.length > 0) return skip(`${ledger.chain} has no ${ledgerMissing.join(', ')}`);
     return null;
@@ -147,7 +174,8 @@ export async function runCases(options: RunOptions): Promise<Report> {
       }
       const runner = RUNNERS[id.toUpperCase()];
       const caseStart = Date.now();
-      const ctx = new CaseContext(options.driver, ledger, payerSeed, options.timeoutMs, (line) => options.log(`  ${id}: ${line}`), shop);
+      // The run's own account is the shop's receiving account: its key is the merchant's.
+      const ctx = new CaseContext(options.driver, ledger, payerSeed, options.timeoutMs, (line) => options.log(`  ${id}: ${line}`), shop, runSeed);
       if (!spec || !runner) {
         results.push({ id, title: spec?.title ?? '?', target: options.driver.name, outcome: 'skip', reason: 'not automated yet', startedAt: new Date().toISOString(), durationMs: 0, states: [], evidence: [] });
         continue;
@@ -213,12 +241,20 @@ export async function runCases(options: RunOptions): Promise<Report> {
  *   PS-04, for runs on the public testnet that should stay short (a version tag);
  * - `nightly`: every case with a runner, the nightly-only ones included (PS-04
  *   needs the public testnet's issuers, PS-10 waits 35 minutes);
+ * - `refund`: every refund case (RF) with a runner. A set of its own: each case pays twice,
+ *   the customer and then the merchant, the run needs the key of the receiving account, and
+ *   it has a budget of its own (chains/spend.ts);
  * - `all`: the whole catalogue, cases without a runner recorded as skipped.
+ *
+ * `automated`, `testnet` and `nightly` are the payment cases (PS) and stay what they were:
+ * the plugins' pipelines run them under a budget sized for one payment per case.
  */
 export function resolveCaseIds(spec: string): string[] {
+  const payment = Object.keys(RUNNERS).filter((id) => groupOf(id) === 'PS');
   if (spec === 'all') return CASES.map((c) => c.id);
-  if (spec === 'nightly') return Object.keys(RUNNERS);
-  if (spec === 'automated') return Object.keys(RUNNERS).filter((id) => !findCase(id)?.nightlyOnly);
-  if (spec === 'testnet') return Object.keys(RUNNERS).filter((id) => !findCase(id)?.longWait);
+  if (spec === 'nightly') return payment;
+  if (spec === 'automated') return payment.filter((id) => !findCase(id)?.nightlyOnly);
+  if (spec === 'testnet') return payment.filter((id) => !findCase(id)?.longWait);
+  if (spec === 'refund') return Object.keys(RUNNERS).filter((id) => groupOf(id) === 'RF');
   return spec.split(',').map((s) => s.trim().toUpperCase()).filter(Boolean);
 }

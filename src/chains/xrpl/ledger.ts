@@ -3,7 +3,8 @@ import type { AccountSetResult, Balances, ChainAsset, FreshAccount, IncomingPaym
 import { checkIssuers, judgeIssuers } from './reset.js';
 import { submitWithRetry } from './submit.js';
 import { parseXrplIncoming } from './incoming.js';
-import { pay } from './payments.js';
+import { requireDestinationTagTransaction, trustlineRemovalTransaction } from './account.js';
+import { pay, type PaymentRequest as XrplPaymentRequest } from './payments.js';
 import { XRPL, type XrplProfile } from './profile.js';
 import { sweep } from './sweep.js';
 import { balances, createFresh, faucet, walletFromSeed } from './wallets.js';
@@ -96,15 +97,9 @@ export class XrplLedger implements Ledger {
 
   async pay(request: PaymentRequest): Promise<PaymentResult> {
     if (!this.assets().some((a) => a.code === request.asset)) throw new Error(`${this.chain}: unknown asset ${request.asset}`);
-    const c = await this.connect();
-    return pay(c, {
-      seed: request.seed,
-      to: request.to,
-      destinationTag: request.identifier === undefined ? undefined : Number.parseInt(request.identifier, 10),
-      amount: request.amount,
-      asset: request.asset,
-      partial: request.partial,
-    }, this.profile);
+    // Read before anything is asked of the network: a request that does not read is refused, not sent in part.
+    const xrplRequest = xrplPaymentRequest(request);
+    return pay(await this.connect(), xrplRequest, this.profile);
   }
 
   async sweep(seed: string, to: string): Promise<SweepResult> {
@@ -118,6 +113,23 @@ export class XrplLedger implements Ledger {
   async requireDepositAuth(seed: string): Promise<AccountSetResult> {
     const wallet = walletFromSeed(seed);
     const answer = await submitWithRetry(await this.connect(), wallet, { TransactionType: 'AccountSet', Account: wallet.classicAddress, SetFlag: AccountSetAsfFlags.asfDepositAuth });
+    const meta = answer.result.meta;
+    const result = typeof meta === 'object' && meta !== null && 'TransactionResult' in meta ? String(meta.TransactionResult) : 'unknown';
+    return { hash: answer.result.hash, result, explorer: this.explorerUrl(answer.result.hash) };
+  }
+
+  async requireDestinationTag(seed: string): Promise<AccountSetResult> {
+    const wallet = walletFromSeed(seed);
+    return this.accountChange(wallet, requireDestinationTagTransaction(wallet.classicAddress));
+  }
+
+  async removeTrustline(seed: string, asset: string): Promise<AccountSetResult> {
+    const wallet = walletFromSeed(seed);
+    return this.accountChange(wallet, trustlineRemovalTransaction(wallet.classicAddress, asset, this.profile));
+  }
+
+  private async accountChange(wallet: Wallet, tx: Parameters<typeof submitWithRetry>[2]): Promise<AccountSetResult> {
+    const answer = await submitWithRetry(await this.connect(), wallet, tx);
     const meta = answer.result.meta;
     const result = typeof meta === 'object' && meta !== null && 'TransactionResult' in meta ? String(meta.TransactionResult) : 'unknown';
     return { hash: answer.result.hash, result, explorer: this.explorerUrl(answer.result.hash) };
@@ -145,6 +157,32 @@ export class XrplLedger implements Ledger {
       this.client = undefined;
     }
   }
+}
+
+/**
+ * A payment as the chain contract asks for it, in the XRPL protocol's terms: the identifier is
+ * the destination tag, and the tags are numbers. Every field of the request is carried over;
+ * one that is dropped here would be a payment that looks right and proves nothing.
+ */
+export function xrplPaymentRequest(request: PaymentRequest): XrplPaymentRequest {
+  return {
+    seed: request.seed,
+    to: request.to,
+    // "12abc" is no tag, and parseInt would make 12 of it.
+    destinationTag: decimalTag(request.identifier, 'payment identifier'),
+    amount: request.amount,
+    asset: request.asset,
+    partial: request.partial,
+    sourceTag: decimalTag(request.sourceTag, 'source tag'),
+    invoiceId: request.invoiceId,
+  };
+}
+
+/** A tag as the chain contract carries it, a decimal string, as the number a transaction takes. */
+export function decimalTag(value: string | undefined, name: string): number | undefined {
+  if (value === undefined) return undefined;
+  if (!/^\d{1,10}$/.test(value)) throw new Error(`a ${name} on the XRP Ledger is a decimal number, got "${value}"`);
+  return Number.parseInt(value, 10);
 }
 
 /**

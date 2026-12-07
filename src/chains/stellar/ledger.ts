@@ -1,5 +1,5 @@
 import { Asset, BASE_FEE, Horizon, Keypair, Memo, Networks, Operation, TransactionBuilder } from '@stellar/stellar-sdk';
-import type { Balances, ChainAsset, FreshAccount, IncomingPayment, Ledger, PaymentRequest, PaymentResult } from '../chain.js';
+import { refuseXrplOnlyFields, type Balances, type ChainAsset, type FreshAccount, type IncomingPayment, type Ledger, type PaymentRequest, type PaymentResult } from '../chain.js';
 import { httpFetch } from '../../http.js';
 import { parseStellarIncoming } from './incoming.js';
 import { NATIVE, TESTNET_EXPLORER_TX, TESTNET_FRIENDBOT, TESTNET_HORIZON, TESTNET_ISSUED } from './assets.js';
@@ -60,6 +60,7 @@ export class StellarLedger implements Ledger {
   }
 
   async pay(request: PaymentRequest): Promise<PaymentResult> {
+    refuseXrplOnlyFields(this.chain, request);
     const kp = Keypair.fromSecret(request.seed);
     const source = await this.horizon.loadAccount(kp.publicKey());
     const asset = this.resolveAsset(request.asset);
