@@ -11,6 +11,8 @@ export interface PlatformState {
   paid: boolean;
   incomplete: boolean;
   awaiting?: boolean;
+  /** The platform shows the order as refunded: `full`, `partial`, or false. Absent where the driver does not say. */
+  refunded?: 'full' | 'partial' | false;
   /** Transaction hashes on the order's payment records, one entry per record (empty when a record has none yet). */
   payments: string[];
   /** The hash in the stored payment intent. */
@@ -29,7 +31,7 @@ export async function readPlatformState(driver: Driver, order: PlacedOrder): Pro
   const d = driver as WithOrderState;
   if (!d.orderState) return null;
   const raw = await d.orderState(order);
-  const state = (raw.state ?? {}) as { is_paid?: boolean; is_incomplete?: boolean; is_awaiting?: boolean; name?: string };
+  const state = (raw.state ?? {}) as { is_paid?: boolean; is_incomplete?: boolean; is_awaiting?: boolean; is_refunded?: boolean; is_refunded_partially?: boolean; name?: string };
   const payments = ((raw.payments as Array<{ transaction_id?: string }> | undefined) ?? []).map((p) => String(p.transaction_id ?? ''));
   const intent = raw.intent as { hash?: string } | null | undefined;
   return {
@@ -37,6 +39,7 @@ export async function readPlatformState(driver: Driver, order: PlacedOrder): Pro
     paid: state.is_paid === true,
     incomplete: state.is_incomplete === true,
     ...(state.is_awaiting !== undefined ? { awaiting: state.is_awaiting === true } : {}),
+    ...(state.is_refunded !== undefined ? { refunded: state.is_refunded === true ? 'full' as const : state.is_refunded_partially === true ? 'partial' as const : false as const } : {}),
     payments,
     ...(intent?.hash ? { intentHash: intent.hash } : {}),
     raw,
