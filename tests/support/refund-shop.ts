@@ -18,7 +18,12 @@ import type { Driver, PaymentPageView, PlacedOrder, ReceivedPaymentView, RefundA
  * receiving account for an order that still waits (its status, the scheduler) and on a
  * refresh that is not throttled; for an order that is closed or held by a refund, a status
  * request answers from what is stored. That is this model's rule, chosen so that a payment
- * on such an order reaches the list only with a refresh; a plugin may look more often.
+ * on such an order reaches the list only with a refresh; a plugin may look more often. The
+ * scheduler also looks at the receiving account of every order with a refund, and then for
+ * payments after the refund, as the core asks of a platform's scheduled task.
+ *
+ * Its status is the core's (INVARIANTS.md, "Payment status"): schema 2, every key present, and a
+ * hold passed first, so a held order is `refund` (`open` or `executed`) whatever arrived.
  */
 export type Fault =
   | 'no-booking' | 'books-again' | 'tag-zero' | 'mainnet-request' | 'no-reference' | 'no-hold' | 'paid-after-refund'
@@ -26,13 +31,20 @@ export type Fault =
   | 'no-paid-before' | 'wrong-asset-as-order-refund' | 'no-cap' | 'cancelled-order-not-refundable' | 'no-duplicate-finding'
   | 'partial-shows-full' | 'lists-nothing'
   | 'request-in-token' | 'partial-without-shortfall' | 'refresh-settles' | 'attach-wrong-hash' | 'attach-says-reference'
-  | 'refund-to-third';
+  | 'refund-to-third'
+  // The status of a held order, and its schema.
+  | 'hold-as-waiting' | 'hold-swapped' | 'refund-without-sum' | 'hold-without-redirect' | 'hold-after-cancel'
+  | 'schema-1-with-refund-key' | 'schema-1-refund-state' | 'schema-2-without-refund'
+  // Payments after a refund.
+  | 'no-payment-after-refund' | 'after-includes-before' | 'payment-after-refund-twice' | 'scheduler-settles';
 
-interface Incoming { hash: string; amount: string; asset: string; sender: string }
+/** `ledger` is the ledger the payment is in: one per transaction, in the order they were sent. */
+interface Incoming { hash: string; amount: string; asset: string; sender: string; ledger: number }
 interface Outgoing { hash: string; to: string; tag?: string; amount: string; asset: string; invoiceId?: string; used: boolean }
 /** `payments` is what the shop has stored, `onLedger` what arrived: the first follows the second with a look at the ledger. */
 interface Order { id: string; reference: string; secret: string; asset: string; requested: string; tag: string; state: string; payments: Incoming[]; onLedger: Incoming[] }
-interface Refund extends RefundRecord { orderId: string; sourceHash: string; assetCode: string }
+/** `createdLedger`: the newest ledger when the refund was created; a payment in it is before the refund. */
+interface Refund extends RefundRecord { orderId: string; sourceHash: string; assetCode: string; createdLedger: number }
 
 const OPEN = ['open', 'paid_partially'];
 const units = (amount: string): bigint => {
@@ -67,6 +79,8 @@ export class RefundShop {
   private readonly outgoing: Outgoing[] = [];
   private seen = 0;
   private counter = 0;
+  /** The newest ledger: every transaction closes one. */
+  private ledgerIndex = 0;
   private clock = 1_800_000_000;
 
   readonly shopConfig: ShopConfig = { chain: 'XRPL', destinationAccount: this.merchant.classicAddress, network: 'testnet', assets: ['XRP', 'RLUSD'], quoteExpirySeconds: 300 };
@@ -85,12 +99,13 @@ export class RefundShop {
       pay: async (request: PaymentRequest): Promise<PaymentResult> => {
         const signer = this.signer(request.seed);
         const hash = this.hex(64);
+        const ledger = ++this.ledgerIndex;
         if (signer === this.merchant) {
           this.signedByMerchant.push(request);
           this.outgoing.push({ hash, to: request.to, tag: request.identifier, amount: request.amount, asset: request.asset, invoiceId: request.invoiceId, used: false });
         } else {
           const order = [...this.orders.values()].find((o) => o.tag === request.identifier && request.to === this.merchant.classicAddress);
-          order?.onLedger.push({ hash, amount: request.amount, asset: request.asset, sender: this.customer.classicAddress });
+          order?.onLedger.push({ hash, amount: request.amount, asset: request.asset, sender: this.customer.classicAddress, ledger });
         }
         return { hash, result: 'tesSUCCESS', validated: true, delivered: request.amount, explorer: `https://explorer.invalid/${hash}`, from: signer.classicAddress };
       },
@@ -126,11 +141,37 @@ export class RefundShop {
     return [...this.refunds.values()].filter((r) => r.orderId === order.id);
   }
 
-  /** A refund of the order's money that is not cancelled holds the order. */
+  /** A refund of the order's money that is not cancelled holds the order: an open one, else the newest executed one. */
   private holding(order: Order): Refund | undefined {
     if (this.faults.has('no-hold')) return undefined;
     const held = this.refundsOf(order).filter((r) => r.purpose === 'order_refund' && r.status !== 'cancelled');
     return held.find((r) => r.status === 'awaiting_execution') ?? held[held.length - 1];
+  }
+
+  /** The hold as the status is given it (the core's `holdOn()`): `open`, `executed` or none. */
+  private holdOn(order: Order): 'open' | 'executed' | undefined {
+    const held = this.holding(order);
+    if (held !== undefined) return held.status === 'awaiting_execution' ? 'open' : 'executed';
+    // A status that still holds the order for a refund that was withdrawn.
+    const withdrawn = this.refundsOf(order).some((r) => r.purpose === 'order_refund' && r.status === 'cancelled');
+    return this.faults.has('hold-after-cancel') && withdrawn ? 'open' : undefined;
+  }
+
+  /**
+   * The core's look for payments after a refund (`lookForPaymentsAfter()`), on what is stored:
+   * every payment on the order in a ledger after the one a refund of the order's money was created
+   * in, in any asset, is a finding `payment_after_refund` on the newest such refund that is not
+   * cancelled; once per refund and payment. No time passes here, so every refund is followed up.
+   */
+  private lookForPaymentsAfter(order: Order): void {
+    for (const payment of order.payments) {
+      const after = (r: Refund): boolean => (this.faults.has('after-includes-before') ? payment.ledger >= r.createdLedger : payment.ledger > r.createdLedger);
+      const carriers = this.refundsOf(order).filter((r) => r.purpose === 'order_refund' && r.status !== 'cancelled' && after(r));
+      const carrier = carriers[carriers.length - 1];
+      if (carrier === undefined) continue;
+      const known = carrier.findings.some((f) => f.code === 'payment_after_refund' && f.hash === payment.hash);
+      if (!known || this.faults.has('payment-after-refund-twice')) carrier.findings.push({ code: 'payment_after_refund', hash: payment.hash });
+    }
   }
 
   /**
@@ -201,7 +242,7 @@ export class RefundShop {
   }
 
   private view(refund: Refund): RefundView {
-    const { orderId: _order, sourceHash: _source, assetCode: _asset, ...record } = refund;
+    const { orderId: _order, sourceHash: _source, assetCode: _asset, createdLedger: _ledger, ...record } = refund;
     let paymentUri: string | null = null;
     if (refund.status === 'awaiting_execution') {
       const token = this.faults.has('request-in-token') ? [`currency=${TESTNET_ISSUED.RLUSD.currency}`, `issuer=${TESTNET_ISSUED.RLUSD.issuer}`] : [];
@@ -287,24 +328,70 @@ export class RefundShop {
       status: async (placed: PlacedOrder): Promise<StatusPayload> => {
         const order = shop.order(placed);
         shop.settle(order);
-        const base = { schema_version: 1, base_asset: order.asset, amount_requested: Number(order.requested), seconds_left: null };
         const closed = !OPEN.includes(order.state);
-        if (shop.holding(order)) return { ...base, state: 'waiting', amount_paid: null, shortfall: null, redirect: 'http://shop.invalid/away' };
+        const hold = shop.holdOn(order);
         const received = shop.received(order);
         const wrong = order.payments.some((p) => p.asset !== order.asset);
-        const state = received >= units(order.requested) ? 'settled' : received > 0n ? 'partial' : wrong ? 'wrong_asset' : 'waiting';
+        const arrived = received > 0n ? Number(text(received)) : wrong ? Number(order.payments[0].amount) : null;
+        // Sent away: a closed order to its page; one a refund holds to the payment page, which shows the notice.
+        const away = closed ? 'http://shop.invalid/order' : 'http://shop.invalid/pay';
+        let answer: Pick<StatusPayload, 'state' | 'amount_paid' | 'shortfall' | 'redirect'> & { refund: StatusPayload['refund'] };
+        if (hold !== undefined && shop.faults.has('hold-as-waiting')) {
+          // The answer before core 0.14 (schema 1, below): the quote alone, without a sum, and sent away.
+          answer = { state: 'waiting', amount_paid: null, shortfall: null, refund: null, redirect: away };
+        } else if (hold !== undefined) {
+          // A hold is passed first: whatever arrived, the order is `refund`, and nothing is asked for.
+          const swapped = hold === 'open' ? 'executed' : 'open';
+          answer = {
+            state: 'refund',
+            amount_paid: shop.faults.has('refund-without-sum') ? null : arrived,
+            shortfall: null,
+            refund: shop.faults.has('hold-swapped') ? swapped : hold,
+            ...(shop.faults.has('hold-without-redirect') ? {} : { redirect: away }),
+          };
+        } else {
+          const state = received >= units(order.requested) ? 'settled' : received > 0n ? 'partial' : wrong ? 'wrong_asset' : 'waiting';
+          answer = {
+            state,
+            amount_paid: arrived,
+            shortfall: state === 'settled' || state === 'waiting' || shop.faults.has('partial-without-shortfall') ? null : Number(text(units(order.requested) - received)),
+            refund: null,
+            ...(closed ? { redirect: 'http://shop.invalid/order' } : {}),
+          };
+        }
+        // The core's keys in its order, then what the plugin appends.
+        const { redirect, refund, ...fields } = answer;
+        const before014 = shop.faults.has('hold-as-waiting');
+        const schema1 = before014 || shop.faults.has('schema-1-with-refund-key') || shop.faults.has('schema-1-refund-state');
+        const keepsKey = !before014 && !shop.faults.has('schema-1-refund-state') && !shop.faults.has('schema-2-without-refund');
         return {
-          ...base,
-          state,
-          amount_paid: received > 0n ? Number(text(received)) : wrong ? Number(order.payments[0].amount) : null,
-          shortfall: state === 'settled' || state === 'waiting' || shop.faults.has('partial-without-shortfall') ? null : Number(text(units(order.requested) - received)),
-          ...(closed ? { redirect: 'http://shop.invalid/order' } : {}),
+          schema_version: schema1 ? 1 : 2,
+          state: fields.state,
+          base_asset: order.asset,
+          amount_requested: Number(order.requested),
+          amount_paid: fields.amount_paid,
+          shortfall: fields.shortfall,
+          seconds_left: null,
+          ...(keepsKey ? { refund } : {}),
+          ...(redirect === undefined ? {} : { redirect }),
         };
       },
       close: async (placed: PlacedOrder) => { shop.order(placed).state = 'cancelled'; },
       safetyNet: async () => {
-        if (!shop.faults.has('scheduler-ignores-refunds')) shop.reconcile();
-        for (const order of shop.orders.values()) shop.settle(order);
+        if (!shop.faults.has('scheduler-ignores-refunds')) {
+          shop.reconcile();
+          // The receiving account of an order with a refund is read first, then the core looks for payments after it.
+          for (const order of shop.orders.values()) {
+            if (shop.refundsOf(order).length === 0) continue;
+            shop.sync(order);
+            if (!shop.faults.has('no-payment-after-refund')) shop.lookForPaymentsAfter(order);
+          }
+        }
+        for (const order of shop.orders.values()) {
+          shop.settle(order);
+          // A scheduler that settles what it read, also on an order whose money went back.
+          if (shop.faults.has('scheduler-settles') && order.state.startsWith('refunded') && shop.received(order) >= units(order.requested)) order.state = 'paid';
+        }
         return { ran: 'the scheduler' };
       },
       orderState: async (placed: PlacedOrder) => {
@@ -346,6 +433,7 @@ export class RefundShop {
           id: shop.hex(32).toLowerCase(), status: 'awaiting_execution', purpose: ask.purpose, amount, asset: { native: payment.asset === 'XRP', currency: payment.asset, issuer: null },
           destination, destinationTag: null, reference: shop.hex(64), payingAccount: shop.merchant.classicAddress,
           execution: null, bookedAt: null, bookingNote: null, findings: [], orderId: order.id, sourceHash: payment.hash, assetCode: payment.asset,
+          createdLedger: shop.ledgerIndex,
         };
         shop.refunds.set(refund.id, refund);
         shop.created++;

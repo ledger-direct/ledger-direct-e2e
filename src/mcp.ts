@@ -2,7 +2,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { readFile } from 'node:fs/promises';
 import { z } from 'zod';
-import { CASES, findCase } from './cases/catalogue.js';
+import { CASES, findCase, STATES } from './cases/catalogue.js';
 import { CHAINS, isChain, ledgerFor, treasurySeedVariable } from './chains/index.js';
 import { INTERLEDGER_ASSETS } from './chains/interledger/assets.js';
 import { type ChainId, describeUnvalidated, type Ledger } from './chains/chain.js';
@@ -125,7 +125,7 @@ export function createServer(options: { session?: ShopSession } = {}): McpServer
     description: 'Polls the status endpoint every 8 s until the order reaches the state (or a redirect appears). Bounded to 50 s so it fits a client timeout; call again if it reports no state yet.',
     inputSchema: {
       orderId: z.string(),
-      state: z.enum(['waiting', 'partial', 'wrong_asset', 'settled', 'expired', 'redirect']),
+      state: z.enum([...STATES, 'redirect']),
       timeoutSeconds: z.number().int().min(8).max(50).default(50),
     },
   }, async ({ orderId, state, timeoutSeconds }) => {

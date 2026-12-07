@@ -1,4 +1,4 @@
-import type { State } from '../cases/catalogue.js';
+import { STATES, type State } from '../cases/catalogue.js';
 
 /**
  * Reads a payment page through the markup contract of `@ledger-direct/payment-ui`
@@ -9,6 +9,8 @@ import type { State } from '../cases/catalogue.js';
  * platform ids or labels; a platform that renders the contract is readable.
  * Since 2026-09-28 all four plugins do (Shopware 1.4.2, PrestaShop 0.5.0,
  * Magento 1.1.0, WooCommerce 1.3.0); the reader for their earlier pages is gone.
+ * `data-ld-state` is one of the status's states (catalogue STATES), `refund` of schema 2
+ * included; a page that names no known state is not read.
  */
 export interface PaymentPageFields {
   state: State;
@@ -27,8 +29,6 @@ export interface PaymentPageFields {
   /** `data-ld-issuer`: tokens only, the issuer the quote names. */
   issuer?: string;
 }
-
-const STATES: readonly State[] = ['waiting', 'partial', 'wrong_asset', 'settled', 'expired'];
 
 /**
  * What a payment page shows in place of the payment request while a refund holds the order:

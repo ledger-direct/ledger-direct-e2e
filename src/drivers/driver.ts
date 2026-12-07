@@ -80,7 +80,9 @@ export interface AccountFinding {
   blocksOffer: boolean;
 }
 
+/** The payment status as a plugin answers it; drivers/status.ts reads it against its schema. */
 export interface StatusPayload {
+  /** 1 up to core 0.13, 2 from core 0.14 (the state `refund` and the key `refund`). */
   schema_version: number;
   state: State;
   base_asset: string;
@@ -88,6 +90,8 @@ export interface StatusPayload {
   amount_paid: unknown;
   shortfall: unknown;
   seconds_left: number | null;
+  /** Schema 2 only: `open` or `executed` in the state `refund`, else null. Absent in schema 1. */
+  refund?: 'open' | 'executed' | null;
   redirect?: string;
 }
 

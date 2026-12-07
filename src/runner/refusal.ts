@@ -1,5 +1,5 @@
-/** The fields of the status contract; any of them in a refusal is order data. */
-const CONTRACT_FIELDS = ['schema_version', 'state', 'base_asset', 'amount_requested', 'amount_paid', 'shortfall', 'seconds_left', 'redirect', 'hash'];
+/** The fields of the status contract, of both schemas (`refund` is schema 2's); any of them in a refusal is order data. */
+const CONTRACT_FIELDS = ['schema_version', 'state', 'base_asset', 'amount_requested', 'amount_paid', 'shortfall', 'seconds_left', 'refund', 'redirect', 'hash'];
 
 /**
  * What a refusal of the status endpoint gives away about the order (PS-07): its

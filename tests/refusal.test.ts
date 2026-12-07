@@ -42,6 +42,12 @@ describe('refusalLeaks (PS-07)', () => {
     expect(refusalLeaks(JSON.stringify({ error: 'forbidden', html: '<script>const o = { "seconds_left" : 120 }</script>' }), 'x')).toEqual(['field seconds_left']);
   });
 
+  it('finds the key refund of status schema 2, in JSON and in an HTML body, and not the word', () => {
+    expect(refusalLeaks('{"error":"forbidden","details":{"refund":"open"}}', 'R100')).toEqual(['field refund']);
+    expect(refusalLeaks('<script>const o = { "refund" : "executed" }</script>', 'R100')).toEqual(['field refund']);
+    expect(refusalLeaks('{"error":"forbidden","message":"no refund for this order"}', 'R100')).toEqual([]);
+  });
+
   it('accepts string values that only mention contract words', () => {
     expect(refusalLeaks('{"error":"forbidden","message":"state unknown, amount_paid not shown"}', 'x')).toEqual([]);
     expect(refusalLeaks('{"error":"forbidden","code":"403"}', 'x')).toEqual([]);

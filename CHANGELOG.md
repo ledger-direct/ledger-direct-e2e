@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- The cases read the payment status of either schema: 1 (core up to 0.13) and 2 (core 0.14), with the
+  state `refund` and the key `refund`. Every status a case reads is checked against its schema; a
+  schema-1 answer with `refund`, or a schema-2 answer without the key, fails the case. `shop_wait_for`
+  and the page reader know the state `refund`.
+- RF-17 and RF-22 check the state `refund`: `executed` after a payment on a refunded order, which the
+  scheduled task records once on the refund as the finding `payment_after_refund`; `open` while the
+  refund awaits its payment. Both need a plugin on core 0.14.
 - The catalogue carries the core's refund cases, RF-01 to RF-22, as a group of their own beside the
   payment cases. `--cases refund` is the set of those that do, and `automated`,
   `testnet` and `nightly` stay the payment cases. `report pr` fills `RF-` lines like `PS-` lines.
