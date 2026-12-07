@@ -338,7 +338,8 @@ export const REFUND_RUNNERS: Record<string, CaseRunner> = {
 
   'RF-17': async (ctx) => {
     const { order, page } = await ctx.placeOrder(ctx.ledger.nativeAsset);
-    const part = await ctx.pay(page, halfOf(page.amountDisplayed));
+    const half = halfOf(page.amountDisplayed);
+    const part = await ctx.pay(page, half);
     const partial = await ctx.pollUntil(order, (s) => s.state === 'partial', 'partial', pace.orderPollMs);
     // Read now and paid at the end. Checked now too: without it the case cannot be played, and nothing is refunded for a case that cannot.
     const shortfall = amountValue(partial.shortfall) ?? '';
@@ -352,13 +353,38 @@ export const REFUND_RUNNERS: Record<string, CaseRunner> = {
 
     // A customer with the old tab, or with the details written down: the request from before the refund.
     const late = await ctx.pay(page, shortfall);
-    const status = await ctx.driver.status(order);
-    ctx.expect(status.state !== 'settled' && status.amount_paid === null, `the status does not say settled and names no sum (${status.state})`);
+    const status = await ctx.status(order);
+    ctx.expect(status.state === 'refund' && status.refund === 'executed', `the status answers refund (executed), not settled (${status.state}${status.refund ? ` ${status.refund}` : ''})`);
+    // What arrived, not what is left after the refund: the part, and the late payment once the shop has stored it.
+    const paid = amountValue(status.amount_paid);
+    const both = sumDecimals([half, shortfall]);
+    ctx.expect(paid !== null && (sameDecimal(paid, half) || (both !== null && sameDecimal(paid, both))), `the status names what arrived as amount_paid (${paid ?? 'nothing'})`);
     ctx.expect(status.redirect !== undefined, 'a page that is still open is sent away');
     ctx.expect((await platform(ctx, order)).paid === false, 'the order is not marked paid by itself');
     await received(ctx, order, late.hash, { refresh: true });
     // The refresh is a look at the ledger, and a look is what settles an order: it must not settle this one.
     ctx.expect((await platform(ctx, order)).paid === false, 'the order is still not marked paid once the shop has listed the late payment');
+
+    // The scheduled task reads the receiving account and records the late payment on the refund.
+    // The list of received payments is read from the shop's tables; it asks no node.
+    const onRefund = async (): Promise<string[]> => {
+      const record = (await shop(ctx).receivedPayments(order)).find((p) => p.hash === part.hash)?.refunds.find((r) => r.id === refund.id);
+      return (record?.findings ?? []).filter((f) => f.code === 'payment_after_refund').map((f) => f.hash);
+    };
+    const deadline = Date.now() + ctx.timeoutMs;
+    let after: string[] = [];
+    do {
+      ctx.note(`scheduler answered ${JSON.stringify((await ctx.driver.safetyNet()) ?? null)}`);
+      after = await onRefund();
+      if (after.length > 0) break;
+      await sleep(pace.refundPollMs);
+    } while (Date.now() < deadline);
+    ctx.expect(after.includes(late.hash), 'the scheduler records the late payment on the refund as the finding payment_after_refund');
+    ctx.expect(after.length === 1, `and no other payment: not the one that was refunded (${after.length} finding(s) payment_after_refund)`);
+    await ctx.driver.safetyNet();
+    const again = await onRefund();
+    ctx.expect(again.length === 1 && again[0] === late.hash, `a second run of the scheduler records it no second time (${again.length} finding(s))`);
+    ctx.expect((await platform(ctx, order)).paid === false, 'the scheduler does not mark the order paid either');
   },
 
   'RF-18': async (ctx) => {
@@ -375,19 +401,24 @@ export const REFUND_RUNNERS: Record<string, CaseRunner> = {
 
   'RF-22': async (ctx) => {
     const { order, page } = await ctx.placeOrder(ctx.ledger.nativeAsset);
-    const part = await ctx.pay(page, halfOf(page.amountDisplayed));
+    const half = halfOf(page.amountDisplayed);
+    const part = await ctx.pay(page, half);
     await ctx.pollUntil(order, (s) => s.state === 'partial', 'partial', pace.orderPollMs);
     await received(ctx, order, part.hash);
     const refund = await create(ctx, order, { sourceHash: part.hash, purpose: 'order_refund', everything: true, ownWalletConfirmed: true });
 
     ctx.expect((await shop(ctx).refundNotice(order)) === 'open', 'the payment page shows that a refund is being processed, instead of asking for the rest');
-    const status = await ctx.driver.status(order);
+    const status = await ctx.status(order);
+    ctx.expect(status.state === 'refund' && status.refund === 'open', `the status answers refund (open) (${status.state}${status.refund ? ` ${status.refund}` : ''})`);
+    const paid = amountValue(status.amount_paid);
+    ctx.expect(paid !== null && sameDecimal(paid, half), `the status names what arrived as amount_paid, not what is left after the refund (${paid ?? 'nothing'})`);
     ctx.expect(status.redirect !== undefined, 'the status sends a page that is still open away');
-    ctx.expect(status.state !== 'settled' && status.state !== 'partial' && status.amount_paid === null, `the status names no sum while the refund is on the order (${status.state})`);
 
     const cancelled = await shop(ctx).cancelRefund(refund.id);
     ctx.expect(cancelled.outcome === 'cancelled', `the refund is withdrawn (${cancelled.outcome})`);
     ctx.expect((await shop(ctx).refundNotice(order)) === null, 'the notice is gone');
+    const open = await ctx.status(order);
+    ctx.expect(open.state === 'partial' && open.redirect === undefined, `the status asks for the rest again and sends nobody away (${open.state}${open.redirect === undefined ? '' : ' + redirect'})`);
     const again = await ctx.driver.paymentPage(order);
     ctx.expect(again.state === 'partial' && again.paymentIdentifier === page.paymentIdentifier, 'the page asks for the rest again, on the same identifier');
   },

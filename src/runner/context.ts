@@ -1,5 +1,6 @@
 import type { Driver, PlacedOrder, PaymentPageView, ShopConfig, StatusPayload } from '../drivers/driver.js';
 import { describeUnvalidated, type Ledger, type PaymentResult } from '../chains/chain.js';
+import { readStatus } from '../drivers/status.js';
 
 export interface Evidence {
   kind: 'order' | 'tx' | 'state' | 'note';
@@ -127,12 +128,21 @@ export class CaseContext {
     return result;
   }
 
+  /**
+   * The order's payment status, read against its schema (drivers/status.ts): a payload that breaks
+   * the contract fails the case here, before a case reads a value from it. Every status a case
+   * reads comes through here.
+   */
+  async status(order: PlacedOrder): Promise<StatusPayload> {
+    return readStatus(await this.driver.status(order));
+  }
+
   /** Polls the status endpoint until `until` accepts a payload, recording every state seen. */
   async pollUntil(order: PlacedOrder, until: (s: StatusPayload) => boolean, label: string, intervalMs = 8000): Promise<StatusPayload> {
     const deadline = Date.now() + this.timeoutMs;
     let last: StatusPayload | undefined;
     while (Date.now() < deadline) {
-      last = await this.driver.status(order);
+      last = await this.status(order);
       if (this.states[this.states.length - 1] !== last.state) {
         this.states.push(last.state);
         this.evidence.push({ kind: 'state', text: `poll: ${last.state}${last.redirect ? ' + redirect' : ''}` });

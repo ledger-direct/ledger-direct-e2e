@@ -7,6 +7,8 @@ import { pace, REFUND_RUNNERS, requestOf } from '../src/runner/refund-cases.js';
 import { resolveCaseIds, runCases } from '../src/runner/run.js';
 import type { CaseResult } from '../src/report/report.js';
 import type { Driver } from '../src/drivers/driver.js';
+import { readPlatformState } from '../src/drivers/platform.js';
+import { SCHEMAS } from '../src/drivers/status.js';
 import { isolateEnv } from './env.js';
 import { type Fault, RefundShop } from './support/refund-shop.js';
 
@@ -203,10 +205,27 @@ describe('a shop that breaks a rule fails the case for it', () => {
     ['attach-wrong-hash', 'RF-16', /executed by the earlier transaction, matched by attached/],
     ['attach-says-reference', 'RF-16', /executed by the earlier transaction, matched by attached/],
     ['paid-after-refund', 'RF-17', /the order is not marked paid by itself/],
-    ['no-hold', 'RF-17', /the status does not say settled and names no sum/],
+    ['no-hold', 'RF-17', /the status answers refund \(executed\), not settled \(partial\)/],
+    ['hold-as-waiting', 'RF-17', /the status answers refund \(executed\), not settled \(waiting\)/],
+    ['hold-swapped', 'RF-17', /the status answers refund \(executed\), not settled \(refund open\)/],
+    ['refund-without-sum', 'RF-17', /the status names what arrived as amount_paid \(nothing\)/],
+    ['hold-without-redirect', 'RF-17', /a page that is still open is sent away/],
+    ['schema-1-with-refund-key', 'RF-17', /status payload: refund is not a key of schema 1/],
+    ['schema-2-without-refund', 'RF-17', /status payload: refund is not present \(schema 2\)/],
     ['refresh-settles', 'RF-17', /the order is still not marked paid once the shop has listed the late payment/],
+    ['no-payment-after-refund', 'RF-17', /the scheduler records the late payment on the refund as the finding payment_after_refund/],
+    ['scheduler-ignores-refunds', 'RF-17', /the scheduler records the late payment on the refund as the finding payment_after_refund/],
+    ['after-includes-before', 'RF-17', /and no other payment: not the one that was refunded \(2 finding/],
+    ['payment-after-refund-twice', 'RF-17', /a second run of the scheduler records it no second time \(2 finding/],
+    ['scheduler-settles', 'RF-17', /the scheduler does not mark the order paid either/],
     ['cancelled-order-not-refundable', 'RF-18', /refundable in full although the order is cancelled/],
     ['no-hold', 'RF-22', /the payment page shows that a refund is being processed/],
+    ['hold-as-waiting', 'RF-22', /the status answers refund \(open\) \(waiting\)/],
+    ['hold-swapped', 'RF-22', /the status answers refund \(open\) \(refund executed\)/],
+    ['refund-without-sum', 'RF-22', /the status names what arrived as amount_paid, not what is left after the refund \(nothing\)/],
+    ['hold-without-redirect', 'RF-22', /the status sends a page that is still open away/],
+    ['hold-after-cancel', 'RF-22', /the status asks for the rest again and sends nobody away \(refund \+ redirect\)/],
+    ['schema-1-refund-state', 'RF-22', /status payload: state is not one of waiting, partial, wrong_asset, settled, expired \(schema 1\)/],
   ];
 
   it.each(broken)('%s: %s', async (fault, id, says) => {
@@ -329,6 +348,30 @@ describe('the shop in memory', () => {
     expect((await driver.receivedPayments!(order, { refresh: true })).map((p) => p.hash)).toEqual([first.hash]);
     expect((await driver.receivedPayments!(order, { refresh: true })).map((p) => p.hash)).toEqual([late.hash, first.hash]);
     expect((await driver.receivedPayments!(order)).map((p) => p.hash)).toEqual([late.hash, first.hash]);
+  });
+
+  it('answers the core\'s status: a held order is refund, and its scheduler records a payment after the refund once', async () => {
+    const shop = new RefundShop();
+    const driver = shop.driver();
+    const ledger = shop.ledger();
+    const order = await driver.placeOrder('XRP');
+    const page = await driver.paymentPage(order);
+    const pay = (amount: string) => ledger.pay({ seed: shop.customer.seed!, to: page.destinationAccount, identifier: page.paymentIdentifier, amount, asset: 'XRP' });
+
+    const first = await pay('0.4');
+    expect(await driver.status(order)).toEqual({ schema_version: 2, state: 'partial', base_asset: 'XRP', amount_requested: 0.8, amount_paid: 0.4, shortfall: 0.4, seconds_left: null, refund: null });
+    const { refund } = await driver.createRefund!(order, { sourceHash: first.hash, purpose: 'order_refund', everything: true, ownWalletConfirmed: true });
+    const late = await pay('0.4');
+    // No refresh: the scheduler reads the receiving account itself before it looks.
+    await driver.safetyNet();
+    await driver.safetyNet();
+
+    const listed = (await driver.receivedPayments!(order)).find((p) => p.hash === first.hash);
+    expect(listed?.refunds.find((r) => r.id === refund!.id)?.findings).toEqual([{ code: 'payment_after_refund', hash: late.hash }]);
+    const held = await driver.status(order);
+    expect(held).toEqual({ schema_version: 2, state: 'refund', base_asset: 'XRP', amount_requested: 0.8, amount_paid: 0.8, shortfall: null, seconds_left: null, refund: 'open', redirect: 'http://shop.invalid/pay' });
+    expect(Object.keys(held)).toEqual([...SCHEMAS[2].keys, 'redirect']);
+    expect(await readPlatformState(driver, order)).toMatchObject({ name: 'paid_partially', paid: false });
   });
 
   it('knows the merchant\'s key and the customer\'s, and pays with no other', async () => {

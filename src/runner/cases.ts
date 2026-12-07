@@ -4,6 +4,7 @@ import { httpFetch } from '../http.js';
 import { CaseContext, RunAborted, sleep } from './context.js';
 import { REFUND_RUNNERS } from './refund-cases.js';
 import { refusalLeaks } from './refusal.js';
+import { readStatusBody } from '../drivers/status.js';
 import type { AccountFinding, StatusPayload } from '../drivers/driver.js';
 
 export type CaseRunner = (ctx: CaseContext) => Promise<void>;
@@ -17,12 +18,12 @@ export const RUNNERS: Record<string, CaseRunner> = {
   'PS-01': async (ctx) => {
     const { order, page } = await ctx.placeOrder(ctx.ledger.nativeAsset);
     ctx.expect(page.state === 'waiting', 'page renders waiting');
-    const first = await ctx.driver.status(order);
+    const first = await ctx.status(order);
     ctx.expect(first.state === 'waiting' && first.redirect === undefined, 'poll answers waiting without redirect');
     await sleep(3000);
-    const second = await ctx.driver.status(order);
+    const second = await ctx.status(order);
     ctx.expect(typeof first.seconds_left === 'number' && typeof second.seconds_left === 'number' && second.seconds_left < first.seconds_left, `seconds_left falls (${first.seconds_left} → ${second.seconds_left})`);
-    ctx.expect(second.schema_version === 1 && second.base_asset === ctx.ledger.nativeAsset, 'contract fields present');
+    ctx.expect(second.base_asset === ctx.ledger.nativeAsset, `contract fields present (status schema ${second.schema_version})`);
   },
 
   'PS-03': async (ctx) => {
@@ -55,15 +56,15 @@ export const RUNNERS: Record<string, CaseRunner> = {
   'PS-08': async (ctx) => {
     const { order } = await ctx.placeOrder(ctx.ledger.nativeAsset);
     // First call syncs (or the throttle window is already open from placing the order); wait it out.
-    await ctx.driver.status(order);
+    await ctx.status(order);
     await sleep(6000);
     const before = await ctx.driver.nodeRequests();
     const t1 = Date.now();
-    const a = await ctx.driver.status(order);
+    const a = await ctx.status(order);
     const firstMs = Date.now() - t1;
     const afterFirst = await ctx.driver.nodeRequests();
     const t2 = Date.now();
-    const b = await ctx.driver.status(order);
+    const b = await ctx.status(order);
     const secondMs = Date.now() - t2;
     const afterSecond = await ctx.driver.nodeRequests();
     if (before === null) {
@@ -139,7 +140,9 @@ RUNNERS['PS-06'] = async (ctx) => {
   ctx.expect(pageResponse.status === 200, 'payment page renders with the key alone');
   ctx.expect(page.state === 'waiting' && page.paymentIdentifier !== '', 'page carries the payment instructions');
   const status = await ctx.driver.statusResponse(order);
-  ctx.expect(status.status === 200 && status.body.includes('"schema_version":1'), 'status endpoint answers the contract without a login');
+  ctx.expect(status.status === 200, `status endpoint answers 200 without a login (got ${status.status})`);
+  const payload = readStatusBody(status.body);
+  ctx.expect(payload.base_asset === ctx.ledger.nativeAsset, `status endpoint answers the contract without a login (status schema ${payload.schema_version})`);
 };
 
 RUNNERS['PS-07'] = async (ctx) => {
@@ -172,7 +175,7 @@ RUNNERS['PS-09'] = async (ctx) => {
   }
   const seen = await platformState(ctx, order);
   ctx.expect(seen.paid === true && seen.hashMatches, 'order is paid with the transaction hash, without a poll');
-  const after = await ctx.driver.status(order);
+  const after = await ctx.status(order);
   ctx.expect(after.redirect !== undefined, 'the next poll only redirects');
 };
 
@@ -181,7 +184,7 @@ RUNNERS['PS-11'] = async (ctx) => {
   await ctx.driver.close(order);
   ctx.note('merchant cancelled the order');
   const paid = await ctx.pay(page, page.amountDisplayed);
-  const status = await ctx.driver.status(order);
+  const status = await ctx.status(order);
   ctx.expect(status.redirect !== undefined, 'poll redirects for a closed order');
   const seen = await platformState(ctx, order);
   ctx.expect(seen.paid === false, 'the payment does not reopen or pay a cancelled order');
@@ -207,7 +210,7 @@ RUNNERS['PS-02'] = async (ctx) => {
     } else {
       ctx.expect(refreshed.paymentIdentifier === page.paymentIdentifier && refreshed.destinationAccount === page.destinationAccount, 'destination account and payment identifier unchanged');
     }
-    const status = await ctx.driver.status(order);
+    const status = await ctx.status(order);
     ctx.expect(typeof status.seconds_left === 'number' && status.seconds_left > 0, 'countdown runs again');
     ctx.note(`amount before ${page.amountDisplayed}, after ${refreshed.amountDisplayed}`);
 
@@ -244,7 +247,7 @@ RUNNERS['PS-10'] = async (ctx) => {
   const { order, page } = await ctx.placeOrder(ctx.ledger.nativeAsset);
   ctx.note(`waiting ${waitMinutes} minutes for the platform's payment session to expire`);
   await sleep(waitMinutes * 60 * 1000);
-  const before = await ctx.driver.status(order);
+  const before = await ctx.status(order);
   ctx.expect(before.redirect === undefined, 'the order still waits after the pause');
   await ctx.pay(page, page.amountDisplayed);
   const settled = await ctx.pollUntil(order, (s) => s.redirect !== undefined, 'redirect after the late payment');
@@ -290,8 +293,8 @@ RUNNERS['PS-12'] = async (ctx) => {
 
   const status = await api.status(order);
   ctx.expect(status.status === 200, `status over the Store API answers 200 (got ${status.status})`);
-  const payload = JSON.parse(status.body) as StatusPayload;
-  ctx.expect(payload.schema_version === 1 && payload.state === 'waiting' && payload.base_asset === ctx.ledger.nativeAsset, 'status over the Store API: schema_version 1, waiting, the native asset');
+  const payload = readStatusBody(status.body);
+  ctx.expect(payload.state === 'waiting' && payload.base_asset === ctx.ledger.nativeAsset, `status over the Store API: the contract (status schema ${payload.schema_version}), waiting, the native asset`);
   ctx.expect(isAmount(payload.amount_requested) && payload.amount_paid === null && payload.shortfall === null && typeof payload.seconds_left === 'number' && payload.redirect === undefined, 'status over the Store API: the contract fields in their waiting shape, no redirect');
 
   const forged = { ...order, secret: 'not-the-key' };
@@ -310,7 +313,7 @@ RUNNERS['PS-12'] = async (ctx) => {
   while (Date.now() < deadline) {
     const answer = await api.status(order);
     if (answer.status !== 200) throw new Error(`status over the Store API answered ${answer.status}`);
-    const payload = JSON.parse(answer.body) as StatusPayload;
+    const payload = readStatusBody(answer.body);
     if (ctx.states[ctx.states.length - 1] !== payload.state) {
       ctx.states.push(payload.state);
       ctx.evidence.push({ kind: 'state', text: `store-api poll: ${payload.state}${payload.redirect ? ' + redirect' : ''}` });

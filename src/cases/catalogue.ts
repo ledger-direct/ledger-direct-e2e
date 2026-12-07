@@ -3,7 +3,13 @@
  * `docs/manual-tests/refund.md` (RF) in the core, instantiated per plugin. Same IDs, same
  * expectations; this file is the machine-readable form the runner and the MCP server hand out.
  */
-export type State = 'waiting' | 'partial' | 'wrong_asset' | 'settled' | 'expired';
+/**
+ * The states of the payment status (core INVARIANTS.md, "Payment status"), in the core's order. Status
+ * schema 1 (core up to 0.13) has the first five; schema 2 (core 0.14) adds `refund`: a refund of the
+ * order's money holds the order. drivers/status.ts reads which schema allows which.
+ */
+export const STATES = ['waiting', 'partial', 'wrong_asset', 'settled', 'expired', 'refund'] as const;
+export type State = (typeof STATES)[number];
 
 /** The catalogue's groups, by the prefix of a case id: payment status and refunds. */
 export const GROUPS = ['PS', 'RF'] as const;
@@ -162,8 +168,8 @@ export const CASES: readonly CaseSpec[] = [
     summary: 'Send the amount to the customer by hand, preview a refund, create it and name the earlier transaction.',
     expects: ['the preview shows the earlier payment (paid_before)', 'after naming it: executed, matched by attached'] },
   { id: 'RF-17', pays: true, needsMerchant: true, needsDriver: REFUND, title: 'Refunded, and the customer pays again', asset: 'XRP',
-    summary: 'Pay part of an order, refund that payment and execute it, then pay the missing part with the request read before the refund.',
-    expects: ['the order is not marked paid by itself', 'the new payment is shown to the merchant'] },
+    summary: 'Pay part of an order, refund that payment and execute it, then pay the missing part with the request read before the refund; run the scheduled task.',
+    expects: ['the status answers refund (executed), not settled, with what arrived as amount_paid', 'the order is not marked paid by itself', 'the new payment is listed among what the order received', 'the scheduled task records it once on the refund as the finding payment_after_refund'] },
   { id: 'RF-18', pays: true, needsMerchant: true, needsDriver: REFUND, title: 'A cancelled order that was paid', asset: 'XRP',
     summary: 'Pay an order, cancel it, refund the payment.',
     expects: ['the payment is listed and refundable although the order is cancelled'] },
@@ -178,7 +184,7 @@ export const CASES: readonly CaseSpec[] = [
     expects: ['the first is refused with sender_may_be_shared as in RF-10', 'the second is created and executed'] },
   { id: 'RF-22', pays: true, needsDriver: ['receivedPayments', 'createRefund', 'cancelRefund', 'refundNotice'], title: 'A refund is under way and the customer opens the payment page', asset: 'XRP',
     summary: 'Pay part of an order, create an order refund and leave it open, open the payment page; cancel the refund.',
-    expects: ['the page shows that a refund is in progress instead of asking for the rest', 'the status sends an open page away', 'after the refund is cancelled the page asks for payment again'] },
+    expects: ['the page shows that a refund is in progress instead of asking for the rest', 'the status answers refund (open), with what arrived as amount_paid, and sends an open page away', 'after the refund is cancelled the status is partial again and the page asks for payment again'] },
 ];
 
 export function findCase(id: string): CaseSpec | undefined {

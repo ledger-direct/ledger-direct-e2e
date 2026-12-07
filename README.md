@@ -75,6 +75,10 @@ refund's record names. And a refund is paid to the run's own customer account on
 names another account is not signed, also when the shop's record names the same one. RF-04 needs an issued asset on
 the chain and a receiving account that can hold it; RF-15 runs the shop's scheduler and reads the list
 of received payments, which asks no node, so nothing but the scheduler can have found the payment.
+RF-17 and RF-22 read the status state `refund` of status schema 2 (core 0.14): `executed` when the
+customer pays again after the refund, a payment the scheduled task then records once on the refund as
+the finding `payment_after_refund`; `open` while the refund awaits its payment, and `partial` again once
+it is cancelled. A plugin on an older core fails both.
 
 ```
 ld-e2e run --target shopware --cases refund --report out/refund.json
@@ -201,6 +205,12 @@ there): `data-ld-state`, `data-ld-amount-requested` and `data-ld-asset` on the r
 and `[data-ld-tag]` by their `data-value`, `data-ld-poll-url` for the status endpoint. A driver never
 parses a platform id or a label; all four plugins render the contract (Shopware 1.4.2, PrestaShop 0.5.0,
 Magento 1.1.0, WooCommerce 1.3.0).
+
+Every status a case reads goes through one reader, `readStatus()` in `src/drivers/status.ts`, against
+the core's status contract (`INVARIANTS.md`, "Payment status"). It takes schema 1 (core up to 0.13,
+five states) and schema 2 (core 0.14, the sixth state `refund` and the key `refund`), since the plugins
+move one at a time: every key of the schema present, null where the state does not use it. A schema-1
+answer with the key or the state `refund` fails the case, and so does a schema-2 answer without the key.
 
 | Platform | Driver | Notes |
 |---|---|---|
