@@ -22,6 +22,13 @@ import { issuedAssetNamed, parseRefundRequest, refundAsset } from './refund-requ
  *
  * A case that changes the customer's account (RF-05: a trust line, RF-06: a flag) pays from
  * an account of its own (CaseContext.withOwnCustomer), never from the treasury.
+ *
+ * A case leaves no refund open behind it. The core refuses a second open refund with the same
+ * paying account, destination, tag, asset and amount, whatever the order (LD-0053), and the
+ * cases of a run pay from the same receiving account to the same customer: one refund left
+ * open would refuse a later case's refund of the same amount. A case closes what it opens;
+ * when it ends, passed or failed, whatever it created that still awaits execution is withdrawn
+ * (leavesNoneOpen), and its evidence says so.
  */
 
 /** How long the cases wait between two looks; a test sets both to nothing. */
@@ -69,13 +76,65 @@ async function received(ctx: CaseContext, order: PlacedOrder, hash: string, opti
   return payment as ReceivedPaymentView;
 }
 
+/** The refunds each case created, with their order: what is withdrawn when the case ends, should one still be open. */
+const createdIn = new WeakMap<CaseContext, Map<string, PlacedOrder>>();
+
+/** Asks the shop to create a refund, and keeps the id of one it creates. Every refund a case creates is created here. */
+async function ask(ctx: CaseContext, order: PlacedOrder, refundAsk: RefundAsk): Promise<RefundAnswer> {
+  const answer = await shop(ctx).createRefund(order, refundAsk);
+  if (answer.refund) {
+    const created = createdIn.get(ctx) ?? new Map<string, PlacedOrder>();
+    created.set(answer.refund.id, order);
+    createdIn.set(ctx, created);
+  }
+  return answer;
+}
+
+/**
+ * Withdraws, when a case ends, each refund it created that still awaits execution, read from
+ * the list of received payments as stored (it asks no node and books nothing). A case that
+ * keeps the rules has closed its refunds by then; this is for one that stopped half-way. It
+ * never fails the case: what it could not withdraw is noted.
+ */
+async function withdrawLeftOpen(ctx: CaseContext): Promise<void> {
+  const created = createdIn.get(ctx);
+  if (!created || created.size === 0) return;
+  const driver = ctx.driver;
+  if (!driver.receivedPayments || !driver.cancelRefund) {
+    ctx.note(`could not look for refunds left open: the ${driver.name} driver has no ${driver.receivedPayments ? 'cancelRefund' : 'receivedPayments'}`);
+    return;
+  }
+  for (const order of new Set(created.values())) {
+    try {
+      const open = (await driver.receivedPayments(order)).flatMap((p) => p.refunds).filter((r) => created.has(r.id) && r.status === 'awaiting_execution');
+      for (const refund of open) {
+        const cancelled = await driver.cancelRefund(refund.id);
+        ctx.note(`refund ${refund.id} was still open when the case ended: withdrawn (${cancelled.outcome})`);
+      }
+    } catch (error) {
+      ctx.note(`could not withdraw the refunds left open on order ${order.id}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+}
+
+/** A refund case, and after it, passed or failed, what it left open withdrawn. */
+function leavesNoneOpen(run: CaseRunner): CaseRunner {
+  return async (ctx) => {
+    try {
+      await run(ctx);
+    } finally {
+      await withdrawLeftOpen(ctx);
+    }
+  };
+}
+
 function describeRefusal(answer: RefundAnswer): string {
   return (answer.refused ?? []).filter((n) => n.blocks).map((n) => n.code).join(', ') || 'no reason given';
 }
 
 /** Creates the refund, which the case expects to be accepted, and notes it. */
-async function create(ctx: CaseContext, order: PlacedOrder, ask: RefundAsk): Promise<RefundView> {
-  const answer = await shop(ctx).createRefund(order, ask);
+async function create(ctx: CaseContext, order: PlacedOrder, refundAsk: RefundAsk): Promise<RefundView> {
+  const answer = await ask(ctx, order, refundAsk);
   if (!answer.refund) throw new Error(`expectation failed: the refund is created (refused: ${describeRefusal(answer)})`);
   const refund = answer.refund;
   ctx.note(`refund ${refund.id}: ${refund.amount} ${refund.asset.currency} to ${refund.destination}${refund.destinationTag === null ? ', no tag' : `, tag ${refund.destinationTag}`}, ${refund.purpose}`);
@@ -199,7 +258,7 @@ function refusedWith(ctx: CaseContext, answer: RefundAnswer, code: string, what:
   ctx.expect(answer.refund === undefined && codes.includes(code), `${what} is refused with ${code}${answer.refund ? ' (it was created)' : codes.length > 0 ? ` (refused with ${codes.join(', ')})` : ''}`);
 }
 
-export const REFUND_RUNNERS: Record<string, CaseRunner> = {
+const REFUND_CASES: Record<string, CaseRunner> = {
   'RF-01': (ctx) => wholePaymentBack(ctx),
 
   'RF-02': async (ctx) => {
@@ -217,7 +276,7 @@ export const REFUND_RUNNERS: Record<string, CaseRunner> = {
     ctx.expect(two.executed.bookedAt !== null, 'the rest is booked');
     ctx.expect((await platform(ctx, order)).refunded === 'full', 'after the rest the order shows as refunded');
 
-    const third = await shop(ctx).createRefund(order, { sourceHash: paid.hash, purpose: 'order_refund', amount: SMALLEST_NATIVE, ownWalletConfirmed: true });
+    const third = await ask(ctx, order, { sourceHash: paid.hash, purpose: 'order_refund', amount: SMALLEST_NATIVE, ownWalletConfirmed: true });
     refusedWith(ctx, third, 'amount_exceeds_refundable', 'a third refund of the smallest unit');
   },
 
@@ -337,10 +396,16 @@ export const REFUND_RUNNERS: Record<string, CaseRunner> = {
   'RF-08': async (ctx) => {
     const { order, paid } = await settledOrder(ctx);
     const payment = await received(ctx, order, paid.hash);
-    const ask: RefundAsk = { sourceHash: paid.hash, purpose: 'order_refund', amount: halfOf(payment.amount), ownWalletConfirmed: true };
-    await create(ctx, order, ask);
-    const second = await shop(ctx).createRefund(order, ask);
-    refusedWith(ctx, second, 'duplicate_open_refund', 'a second refund to the same destination, tag, asset and amount');
+    const same: RefundAsk = { sourceHash: paid.hash, purpose: 'order_refund', amount: halfOf(payment.amount), ownWalletConfirmed: true };
+    const first = await create(ctx, order, same);
+    try {
+      const second = await ask(ctx, order, same);
+      refusedWith(ctx, second, 'duplicate_open_refund', 'a second refund to the same destination, tag, asset and amount');
+    } finally {
+      // Left open, the first would refuse every later case's refund of the same amount.
+      const cancelled = await shop(ctx).cancelRefund(first.id);
+      ctx.note(`refund ${first.id} withdrawn by the case (${cancelled.outcome})`);
+    }
   },
 
   'RF-09': (ctx) => wholePaymentBack(ctx, (refund) => {
@@ -528,3 +593,6 @@ export const REFUND_RUNNERS: Record<string, CaseRunner> = {
     ctx.expect(again.state === 'partial' && again.paymentIdentifier === page.paymentIdentifier, 'the page asks for the rest again, on the same identifier');
   },
 };
+
+/** The refund cases, each followed by the withdrawal of what it left open. */
+export const REFUND_RUNNERS: Record<string, CaseRunner> = Object.fromEntries(Object.entries(REFUND_CASES).map(([id, run]) => [id, leavesNoneOpen(run)]));

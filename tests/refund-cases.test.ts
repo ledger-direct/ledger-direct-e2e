@@ -6,7 +6,7 @@ import { CaseContext } from '../src/runner/context.js';
 import { expectArrived, pace, REFUND_RUNNERS, requestOf } from '../src/runner/refund-cases.js';
 import { resolveCaseIds, runCases } from '../src/runner/run.js';
 import type { CaseResult } from '../src/report/report.js';
-import type { Driver } from '../src/drivers/driver.js';
+import type { Driver, RefundAsk } from '../src/drivers/driver.js';
 import { readPlatformState } from '../src/drivers/platform.js';
 import { SCHEMAS } from '../src/drivers/status.js';
 import { treasurySeedVariable } from '../src/chains/index.js';
@@ -56,11 +56,14 @@ describe('the refund cases with a runner', () => {
     expect(without).toEqual(['RF-11', 'RF-12', 'RF-19', 'RF-20', 'RF-21']);
   });
 
-  it.each(AUTOMATED)('%s passes against a shop that keeps the rules', async (id) => {
-    const { result } = await run(id, shopFor(id));
+  it.each(AUTOMATED)('%s passes against a shop that keeps the rules, and closes every refund it opened itself', async (id) => {
+    const shop = shopFor(id);
+    const { result } = await run(id, shop);
 
     expect(result.reason).toBeUndefined();
     expect(result.outcome).toBe('pass');
+    expect(shop.openRefunds()).toEqual([]);
+    expect(result.evidence.filter((e) => /still open when the case ended/.test(e.text))).toEqual([]);
   });
 
   it('leave no key in what a case reports', async () => {
@@ -378,6 +381,60 @@ describe('the refund cases and the run', () => {
 });
 
 /**
+ * The core refuses a second open refund with the same paying account, destination, tag, asset
+ * and amount, whatever the order, and the cases of a run share the paying account and the
+ * customer. So no case may leave a refund open behind it.
+ */
+describe('no refund left open behind a case', () => {
+  async function runMany(ids: string[], shop: RefundShop): Promise<CaseResult[]> {
+    process.env[treasurySeedVariable(shop.chain)] = shop.customer.seed!;
+    const report = await runCases({ driver: shop.driver(), ledger: new GuardedLedger(shop.ledger(), new SpendGuard('50')), baseUrl: 'http://shop.invalid', caseIds: ids, timeoutMs: 50, version: 'test', log: () => {}, keepAccount: true });
+    return report.results;
+  }
+  const withdrawnByRunner = (result: CaseResult) => result.evidence.filter((e) => /still open when the case ended: withdrawn/.test(e.text));
+
+  it('lets RF-13, RF-14 and RF-15 create their refund after RF-08, in one run with the same order total', async () => {
+    const shop = new RefundShop();
+    const results = await runMany(['RF-08', 'RF-13', 'RF-14', 'RF-15'], shop);
+
+    expect(results.map((r) => [r.id, r.outcome, r.reason])).toEqual([['RF-08', 'pass', undefined], ['RF-13', 'pass', undefined], ['RF-14', 'pass', undefined], ['RF-15', 'pass', undefined]]);
+    expect(shop.openRefunds()).toEqual([]);
+  });
+
+  it('RF-08 withdraws the refund it opened itself', async () => {
+    const shop = new RefundShop();
+    const { result } = await run('RF-08', shop);
+
+    expect(result.outcome).toBe('pass');
+    expect(result.evidence.filter((e) => /withdrawn by the case \(cancelled\)/.test(e.text))).toHaveLength(1);
+    expect(withdrawnByRunner(result)).toEqual([]);
+    expect(shop.openRefunds()).toEqual([]);
+  });
+
+  it('RF-08 withdraws it also when it fails, and the run what a broken shop created besides', async () => {
+    const shop = new RefundShop();
+    shop.faults.add('no-duplicate-lock');
+    const { result } = await run('RF-08', shop);
+
+    expect(result.outcome).toBe('fail');
+    expect(result.evidence.filter((e) => /withdrawn by the case \(cancelled\)/.test(e.text))).toHaveLength(1);
+    expect(withdrawnByRunner(result)).toHaveLength(1);
+    expect(shop.openRefunds()).toEqual([]);
+  });
+
+  it.each(['RF-01', 'RF-07', 'RF-13'])('%s, stopped right after creating its refund, leaves it withdrawn by the run and says so', async (id) => {
+    const shop = new RefundShop();
+    shop.faults.add('no-reference');
+    const { result } = await run(id, shop);
+
+    expect(result.outcome).toBe('fail');
+    expect(withdrawnByRunner(result)).toHaveLength(1);
+    expect(shop.openRefunds()).toEqual([]);
+    expect(shop.signedByMerchant).toEqual([]);
+  });
+});
+
+/**
  * RF-05 and RF-06 change the customer's account: a trust line, a flag. They do it on an account
  * of the case's own, never the treasury's, and send what it holds back afterwards.
  */
@@ -544,6 +601,32 @@ describe('the shop in memory', () => {
     await expect(ledger.requireDestinationTag!(shop.customer.seed!)).rejects.toThrow(/no case's own account/);
     await expect(ledger.removeTrustline!(shop.merchant.seed!, 'RLUSD')).rejects.toThrow(/no case's own account/);
     expect(shop.accountChanges.map((change) => change.address)).toEqual([own.address, own.address, bare.address]);
+  });
+
+  it('holds the core\'s lock across orders: one open refund per destination, tag, asset and amount, in the preview too', async () => {
+    const shop = new RefundShop();
+    const driver = shop.driver();
+    const ledger = shop.ledger();
+    const paidOrder = async () => {
+      const order = await driver.placeOrder('XRP');
+      const page = await driver.paymentPage(order);
+      const paid = await ledger.pay({ seed: shop.customer.seed!, to: page.destinationAccount, identifier: page.paymentIdentifier, amount: '0.8', asset: 'XRP' });
+      await driver.status(order);
+      return { order, hash: paid.hash };
+    };
+    const one = await paidOrder();
+    const two = await paidOrder();
+    const half = (hash: string, amount = '0.4'): RefundAsk => ({ sourceHash: hash, purpose: 'order_refund', amount, ownWalletConfirmed: true });
+
+    const first = (await driver.createRefund!(one.order, half(one.hash))).refund!;
+    const preview = await driver.refundPreview!(two.order, half(two.hash));
+    expect(preview.notices).toContainEqual({ code: 'duplicate_open_refund', blocks: true, context: { refund: first.id } });
+    expect((await driver.createRefund!(two.order, half(two.hash))).refused?.map((n) => n.code)).toEqual(['duplicate_open_refund']);
+    const other = (await driver.createRefund!(two.order, half(two.hash, '0.3'))).refund!;
+    expect(other.amount).toBe('0.3');
+
+    await driver.cancelRefund!(first.id);
+    expect((await driver.createRefund!(two.order, half(two.hash))).refund?.amount).toBe('0.4');
   });
 
   it('knows the merchant\'s key and the customer\'s, and pays with no other', async () => {

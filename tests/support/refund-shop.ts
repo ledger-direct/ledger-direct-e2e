@@ -350,6 +350,11 @@ export class RefundShop {
       const shown = payment.sourceTag === undefined || this.faults.has('source-tag-hidden') ? {} : { source_tag: payment.sourceTag };
       notices.push({ code: 'sender_may_be_shared', blocks: true, context: { sender: payment.sender, reason: this.faults.has('wrong-shared-reason') ? 'source_unreadable' : reason, ...shown } });
     } else if (!confirmed) block('confirmation_required');
+    // The core's lock (Refund::openKey): one open refund per paying account, destination, tag, asset and
+    // amount, across every order of the shop: the order is not part of the key.
+    const open = amount !== null && decimalUnits(amount) !== null ? [...this.refunds.values()].find((r) => r.status === 'awaiting_execution' && r.payingAccount === this.merchant.classicAddress
+      && r.destination === payment.sender && r.destinationTag === null && r.assetCode === payment.asset && units(r.amount) === units(amount)) : undefined;
+    if (open && !this.faults.has('no-duplicate-lock')) notices.push({ code: 'duplicate_open_refund', blocks: true, context: { refund: open.id } });
     const before = this.outgoing.find((o) => !o.used && o.to === payment.sender);
     if (before && !this.faults.has('no-paid-before')) notices.push({ code: 'paid_before', blocks: false, context: { hash: before.hash, amount: before.amount } });
     return { notices, amount, payment };
@@ -373,6 +378,11 @@ export class RefundShop {
   }
 
   /** Stores a refund of the payment, awaiting execution. */
+  /** The refunds that still await execution, of every order: what the core's lock holds against a new one. */
+  openRefunds(): string[] {
+    return [...this.refunds.values()].filter((r) => r.status === 'awaiting_execution').map((r) => r.id);
+  }
+
   private store(order: Order, purpose: RefundAsk['purpose'], payment: Incoming, amount: string, destination: string): Refund {
     const refund: Refund = {
       id: this.hex(32).toLowerCase(), status: 'awaiting_execution', purpose, amount, asset: { native: payment.asset === this.nativeAsset, currency: payment.asset, issuer: null },
@@ -575,8 +585,6 @@ export class RefundShop {
         if (notices.some((n) => n.blocks) || !payment || amount === null) return { refused: notices };
         // A shop that names another account than the sender, in the record and in the request alike.
         const destination = shop.faults.has('refund-to-third') ? shop.third : payment.sender;
-        const same = [...shop.refunds.values()].some((r) => r.status === 'awaiting_execution' && r.destination === destination && r.assetCode === payment.asset && units(r.amount) === units(amount));
-        if (same && !shop.faults.has('no-duplicate-lock')) return { refused: [{ code: 'duplicate_open_refund', blocks: true, context: {} }] };
         return { refund: shop.view(shop.store(order, ask.purpose, payment, amount, destination)) };
       },
       refundStatus: async (refundId: string) => {

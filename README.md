@@ -85,7 +85,11 @@ RF-17 and RF-22 read the status state `refund` of status schema 2 (core 0.14): `
 customer pays again after the refund, a payment the scheduled task then records once on the refund as
 the finding `payment_after_refund` (the task runs before the merchant's refresh, so it has to read the
 receiving account itself); `open` while the refund awaits its payment, and `partial` again once
-it is cancelled. A plugin on an older core fails both.
+it is cancelled. A plugin on an older core fails both. A case leaves no refund open: the core refuses
+a second open refund with the same paying account, destination, tag, asset and amount whatever the
+order, and all cases of a run pay from one receiving account to one customer. RF-08 withdraws the
+refund it opens; for a case that stops half-way, the run withdraws what it left open and notes it in
+the case's evidence.
 
 ```
 ld-e2e run --target shopware --cases refund --report out/refund.json
