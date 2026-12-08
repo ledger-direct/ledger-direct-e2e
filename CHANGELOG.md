@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- RF-05, RF-06, RF-09 and RF-10 run: a customer without the trust line, a sender that requires a tag,
+  RF-01 on Xahau, a payment with a source tag. RF-05 and RF-06 pay from an account of the case's own.
+- RF-17 runs the scheduled task before the refresh, and reads the status again after the refresh.
 - The cases read the payment status of either schema: 1 (core up to 0.13) and 2 (core 0.14), with the
   state `refund` and the key `refund`. Every status a case reads is checked against its schema; a
   schema-1 answer with `refund`, or a schema-2 answer without the key, fails the case. `shop_wait_for`

@@ -131,6 +131,11 @@ export interface RefundPreviewView {
   amount: string | null;
   destination: string | null;
   destinationTag: string | null;
+  /**
+   * The `SourceTag` the payment carried, as a decimal: the tag to ask the customer about, by the
+   * ledger's convention the one a refund names. Shown, never used by the core on its own. Null for none.
+   */
+  sourceTag: string | null;
 }
 
 /** A transaction of the paying account that concerns a refund and is not its execution. */

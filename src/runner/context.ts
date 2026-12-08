@@ -1,5 +1,5 @@
 import type { Driver, PlacedOrder, PaymentPageView, ShopConfig, StatusPayload } from '../drivers/driver.js';
-import { describeUnvalidated, type Ledger, type PaymentResult } from '../chains/chain.js';
+import { describeUnvalidated, type AccountSetResult, type Ledger, type PaymentResult } from '../chains/chain.js';
 import { readStatus } from '../drivers/status.js';
 
 export interface Evidence {
@@ -31,6 +31,25 @@ export interface MerchantPayment {
   asset: string;
   /** The refund's reference, as the request names it (`invoiceid`). */
   invoiceId?: string;
+}
+
+/**
+ * A customer account of the case's own (RF-05, RF-06): a case that changes what the customer's
+ * account is (a flag, a trust line) pays from one of these, never from the treasury, which
+ * every run of every plugin pays from. Its key stays inside the context: a case gets the
+ * address and what can be done with the account, so no case can hand the treasury's key to a
+ * change of an account.
+ */
+export interface OwnCustomer {
+  readonly address: string;
+  /** The treasury sends the account what it is to pay with (RF-05: the order's token). A payment like any other. */
+  fund(amount: string, asset: string): Promise<PaymentResult>;
+  /** Pays an order's payment page from the account, as the customer: to the page's account, with its tag. */
+  pay(page: PaymentPageView, amount: string, asset?: string): Promise<PaymentResult>;
+  /** Sets `RequireDest` on the account (Ledger.requireDestinationTag). */
+  requireDestinationTag(): Promise<AccountSetResult>;
+  /** Gives up the account's trust line to an issued asset (Ledger.removeTrustline). */
+  removeTrustline(asset: string): Promise<AccountSetResult>;
 }
 
 export class CaseContext {
@@ -76,6 +95,44 @@ export class CaseContext {
     const result = await this.ledger.pay({ seed: this.merchantSeed, to: payment.to, identifier: payment.identifier, amount: payment.amount, asset: payment.asset, invoiceId: payment.invoiceId });
     this.evidence.push({ kind: 'tx', text: `merchant sent ${payment.amount} ${payment.asset}${payment.identifier === undefined ? ', no tag' : `, tag ${payment.identifier}`} → ${result.result}`, hash: result.hash, explorer: result.explorer });
     this.log(`merchant paid ${payment.amount} ${payment.asset}: ${result.result} ${result.hash}`);
+    if (!result.validated) throw new Error(describeUnvalidated(result));
+    return result;
+  }
+
+  /**
+   * Runs `body` with a customer account of the case's own (OwnCustomer), made on the ledger for
+   * this case, and sends what it holds back to the treasury afterwards, also when the body
+   * fails (returnToTreasury).
+   */
+  async withOwnCustomer<T>(options: { trustlines?: boolean }, body: (customer: OwnCustomer) => Promise<T>): Promise<T> {
+    const fresh = await this.ledger.createFresh(options);
+    const seed = fresh.seed;
+    this.note(`the case's own customer account: ${fresh.address}`);
+    const change = async (what: string, made: AccountSetResult | undefined): Promise<AccountSetResult> => {
+      if (made === undefined) throw new Error(`${this.ledger.chain} cannot ${what}`);
+      this.evidence.push({ kind: 'tx', text: `${what} on ${fresh.address} → ${made.result}`, hash: made.hash, explorer: made.explorer });
+      this.log(`${what} on ${fresh.address}: ${made.result} ${made.hash}`);
+      return made;
+    };
+    const customer: OwnCustomer = {
+      address: fresh.address,
+      fund: (amount, asset) => this.send(this.payerSeed, { to: fresh.address, amount, asset }, `treasury sent the case's own customer ${amount} ${asset}`),
+      pay: (page, amount, asset = page.asset) => this.send(seed, { to: page.destinationAccount, identifier: page.paymentIdentifier, amount, asset }, `the case's own customer sent ${amount} ${asset}`),
+      requireDestinationTag: async () => change('set RequireDest', await this.ledger.requireDestinationTag?.(seed)),
+      removeTrustline: async (asset) => change(`give up the ${asset} trust line`, await this.ledger.removeTrustline?.(seed, asset)),
+    };
+    try {
+      return await body(customer);
+    } finally {
+      await this.returnToTreasury(seed);
+    }
+  }
+
+  /** One payment, noted as evidence; a payment that is not validated fails the case. */
+  private async send(seed: string, payment: { to: string; identifier?: string; amount: string; asset: string; sourceTag?: string; partial?: boolean }, what: string): Promise<PaymentResult> {
+    const result = await this.ledger.pay({ seed, ...payment });
+    this.evidence.push({ kind: 'tx', text: `${what} → ${result.result}`, hash: result.hash, explorer: result.explorer });
+    this.log(`${what}: ${result.result} ${result.hash}`);
     if (!result.validated) throw new Error(describeUnvalidated(result));
     return result;
   }

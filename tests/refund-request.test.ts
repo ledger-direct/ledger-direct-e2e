@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { classicAddressToXAddress, encode, Wallet } from 'xrpl';
 import { TESTNET_ISSUED } from '../src/chains/xrpl/assets.js';
-import { parseRefundRequest, refundAsset, RefundRequestError } from '../src/runner/refund-request.js';
+import { issuedAssetNamed, parseRefundRequest, refundAsset, RefundRequestError } from '../src/runner/refund-request.js';
 
 // A fresh random address: nothing here is derived from a real seed.
 const customer = Wallet.generate().classicAddress;
@@ -174,5 +174,23 @@ describe('the asset a refund\'s record names', () => {
       expect(() => refundAsset(asset, chain), JSON.stringify(asset)).toThrow(says);
       expect(() => refundAsset(asset, chain), JSON.stringify(asset)).toThrow(RefundRequestError);
     }
+  });
+});
+
+/** RF-05: a refusal for a missing trust line names the token by its currency and issuer. */
+describe('the asset a notice names', () => {
+  it('is the token with that currency and issuer, in the case the node writes the code in', () => {
+    const { currency, issuer } = TESTNET_ISSUED.RLUSD;
+    expect(issuedAssetNamed({ currency, issuer }, 'XRPL')).toBe('RLUSD');
+    expect(issuedAssetNamed({ currency: currency.toLowerCase(), issuer }, 'XRPL')).toBe('RLUSD');
+  });
+
+  it('is none for a context without both, for another issuer, for another chain\'s setup', () => {
+    const { currency, issuer } = TESTNET_ISSUED.RLUSD;
+    expect(issuedAssetNamed({}, 'XRPL')).toBeNull();
+    expect(issuedAssetNamed({ currency }, 'XRPL')).toBeNull();
+    expect(issuedAssetNamed({ currency, issuer: TESTNET_ISSUED.USDC.issuer }, 'XRPL')).toBeNull();
+    expect(issuedAssetNamed({ currency, issuer }, 'XAHAU')).toBeNull();
+    expect(issuedAssetNamed({ currency, issuer }, 'STELLAR')).toBeNull();
   });
 });

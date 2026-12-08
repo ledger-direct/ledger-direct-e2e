@@ -259,7 +259,7 @@ program
 const cases = program.command('cases').description('the case catalogue: payment status (PS) and refunds (RF)');
 cases
   .command('list')
-  .action(() => out(CASES, () => CASES.map((c) => `${c.id}  ${c.title}${c.nightlyOnly ? '  (nightly only)' : ''}${c.targets ? `  (${c.targets.join(', ')} only)` : ''}`).join('\n')));
+  .action(() => out(CASES, () => CASES.map((c) => `${c.id}  ${c.title}${c.nightlyOnly ? '  (nightly only)' : ''}${c.targets ? `  (${c.targets.join(', ')} only)` : ''}${c.chains ? `  (${c.chains.join(', ')} only)` : ''}`).join('\n')));
 cases
   .command('show <id>')
   .action((id: string) => {

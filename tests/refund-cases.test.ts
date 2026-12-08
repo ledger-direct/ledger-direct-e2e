@@ -3,18 +3,27 @@ import { CASES, findCase } from '../src/cases/catalogue.js';
 import { GuardedLedger, parseBudget, SpendGuard } from '../src/chains/spend.js';
 import { RUNNERS } from '../src/runner/cases.js';
 import { CaseContext } from '../src/runner/context.js';
-import { pace, REFUND_RUNNERS, requestOf } from '../src/runner/refund-cases.js';
+import { expectArrived, pace, REFUND_RUNNERS, requestOf } from '../src/runner/refund-cases.js';
 import { resolveCaseIds, runCases } from '../src/runner/run.js';
 import type { CaseResult } from '../src/report/report.js';
 import type { Driver } from '../src/drivers/driver.js';
 import { readPlatformState } from '../src/drivers/platform.js';
 import { SCHEMAS } from '../src/drivers/status.js';
+import { treasurySeedVariable } from '../src/chains/index.js';
 import { isolateEnv } from './env.js';
 import { type Fault, RefundShop } from './support/refund-shop.js';
 
-isolateEnv(['LEDGERDIRECT_TESTNET_XRPL_TREASURY_SEED', 'LD_E2E_SHOPWARE_SHOP_ACCOUNT', 'LEDGERDIRECT_TESTNET_SHOPWARE_SHOP_ADDRESS']);
+isolateEnv(['LEDGERDIRECT_TESTNET_XRPL_TREASURY_SEED', 'LEDGERDIRECT_TESTNET_XAHAU_TREASURY_SEED', 'LD_E2E_SHOPWARE_SHOP_ACCOUNT', 'LEDGERDIRECT_TESTNET_SHOPWARE_SHOP_ADDRESS']);
 
-const AUTOMATED = ['RF-01', 'RF-02', 'RF-03', 'RF-04', 'RF-07', 'RF-08', 'RF-13', 'RF-14', 'RF-15', 'RF-16', 'RF-17', 'RF-18', 'RF-22'];
+const AUTOMATED = ['RF-01', 'RF-02', 'RF-03', 'RF-04', 'RF-05', 'RF-06', 'RF-07', 'RF-08', 'RF-09', 'RF-10', 'RF-13', 'RF-14', 'RF-15', 'RF-16', 'RF-17', 'RF-18', 'RF-22'];
+
+/** The cases that pay from an account of their own, and change it. */
+const OWN_CUSTOMER = ['RF-05', 'RF-06'];
+
+/** The shop a case is tried against: RF-09 is a case for Xahau, every other one for the XRP Ledger. */
+function shopFor(id: string): RefundShop {
+  return new RefundShop(id === 'RF-09' ? 'XAHAU' : 'XRPL');
+}
 
 const savedPace = { ...pace };
 
@@ -29,7 +38,7 @@ afterEach(() => {
 
 /** One case against the shop in memory, as a run does it: fresh receiving account, the merchant's key in the case's hands. */
 async function run(id: string, shop: RefundShop, options: { budget?: string; timeoutMs?: number; driver?: Driver } = {}): Promise<{ result: CaseResult; spent: Record<string, string> }> {
-  process.env.LEDGERDIRECT_TESTNET_XRPL_TREASURY_SEED = shop.customer.seed!;
+  process.env[treasurySeedVariable(shop.chain)] = shop.customer.seed!;
   const guard = new SpendGuard('50', options.budget ? parseBudget(options.budget) : undefined);
   const report = await runCases({ driver: options.driver ?? shop.driver(), ledger: new GuardedLedger(shop.ledger(), guard), baseUrl: 'http://shop.invalid', caseIds: [id], timeoutMs: options.timeoutMs ?? 50, version: 'test', log: () => {}, keepAccount: true });
   return { result: report.results[0], spent: guard.summary().spent };
@@ -44,11 +53,11 @@ describe('the refund cases with a runner', () => {
 
   it('leave the cases of the later steps in the catalogue without a runner', () => {
     const without = CASES.filter((c) => c.id.startsWith('RF-') && !(c.id in RUNNERS)).map((c) => c.id);
-    expect(without).toEqual(['RF-05', 'RF-06', 'RF-09', 'RF-10', 'RF-11', 'RF-12', 'RF-19', 'RF-20', 'RF-21']);
+    expect(without).toEqual(['RF-11', 'RF-12', 'RF-19', 'RF-20', 'RF-21']);
   });
 
   it.each(AUTOMATED)('%s passes against a shop that keeps the rules', async (id) => {
-    const { result } = await run(id, new RefundShop());
+    const { result } = await run(id, shopFor(id));
 
     expect(result.reason).toBeUndefined();
     expect(result.outcome).toBe('pass');
@@ -56,11 +65,14 @@ describe('the refund cases with a runner', () => {
 
   it('leave no key in what a case reports', async () => {
     for (const id of AUTOMATED) {
-      const shop = new RefundShop();
+      const shop = shopFor(id);
       const { result } = await run(id, shop);
       const said = JSON.stringify(result);
       expect(said, id).not.toContain(shop.merchant.seed);
       expect(said, id).not.toContain(shop.customer.seed);
+      // The accounts a case made for itself: there are some to look at, and none of their keys is said.
+      expect(shop.own.size, id).toBe(OWN_CUSTOMER.includes(id) ? 1 : 0);
+      for (const { wallet } of shop.own.values()) expect(said, id).not.toContain(wallet.seed);
     }
   });
 });
@@ -130,6 +142,26 @@ describe('what the merchant signs', () => {
     expect(shop.signedByMerchant).toEqual([]);
   });
 
+  it('never signs a refund to another account than the customer of the run on Xahau either (RF-09)', async () => {
+    const shop = new RefundShop('XAHAU');
+    shop.faults.add('refund-to-third');
+    const { result } = await run('RF-09', shop);
+
+    expect(result.outcome).toBe('fail');
+    expect(result.reason).toMatch(/the refund goes to the sender, without a tag/);
+    expect(shop.signedByMerchant).toEqual([]);
+  });
+
+  it('signs on Xahau what the request names: XAH, and the request names Xahau\'s test network', async () => {
+    const shop = new RefundShop('XAHAU');
+    const { result, spent } = await run('RF-09', shop, { budget: 'XAH=1.6' });
+
+    expect(result.outcome).toBe('pass');
+    expect(shop.signedByMerchant).toMatchObject([{ to: shop.customer.classicAddress, amount: '0.8', asset: 'XAH' }]);
+    expect(shop.signedByMerchant[0].identifier).toBeUndefined();
+    expect(spent).toEqual({ XAH: '1.6' });
+  });
+
   it('signs nothing to the customer either in the one case that pays by hand, beyond that payment', async () => {
     const shop = new RefundShop();
     shop.faults.add('refund-to-third');
@@ -192,10 +224,26 @@ describe('a shop that breaks a rule fails the case for it', () => {
     ['surplus-changes-state', 'RF-03', /the order is still paid/],
     ['wrong-asset-as-order-refund', 'RF-04', /an order refund of that payment is refused with purpose_not_allowed/],
     ['surplus-changes-state', 'RF-04', /the order's state does not change/],
+    ['quotes-native', 'RF-05', /the order is quoted in RLUSD \(XRP\)/],
+    ['sender-misread', 'RF-05', /the shop names the case's own customer as the sender/],
+    ['trustline-stays', 'RF-05', /the customer's RLUSD trust line is gone from the ledger \(lines: RLUSD\)/],
+    ['trustline-not-checked', 'RF-05', /a refund to the customer is refused with trustline_missing \(allowed\)/],
+    ['trustline-without-asset', 'RF-05', /the refusal names the currency and the issuer of RLUSD \(\{\}\)/],
+    ['preview-creates', 'RF-05', /nothing is created \(1 refund\(s\) of the payment\)/],
+    ['sender-misread', 'RF-06', /the shop names the case's own customer as the sender/],
+    ['flag-refused', 'RF-06', /RequireDest is set on the customer's account \(tecNO_PERMISSION\)/],
+    ['require-dest-not-checked', 'RF-06', /a refund to the sender without a tag is refused with sender_may_be_shared, reason requires_tag \(confirmation_required\)/],
+    ['wrong-shared-reason', 'RF-06', /a refund to the sender without a tag is refused with sender_may_be_shared, reason requires_tag \(reason source_unreadable\)/],
+    ['confirmation-overrides-sender', 'RF-06', /the confirmation does not help: the same refund with it is refused with sender_may_be_shared, reason requires_tag \(allowed\)/],
     ['any-amount-executes', 'RF-07', /the finding amount_mismatch/],
     ['no-duplicate-lock', 'RF-08', /is refused with duplicate_open_refund \(it was created\)/],
     ['attach-wrong-hash', 'RF-07', /executed by the transaction the merchant named/],
     ['attach-says-reference', 'RF-07', /matched by attached, with the deviation amount/],
+    ['xahau-request-on-xrpl', 'RF-09', /the request ends in network=XAHAUTESTNET \(https:\/\/xrplf\.org\/\/send\?.*&network=TESTNET\)/],
+    ['source-tag-not-checked', 'RF-10', /a refund to the sender with the confirmation is refused with sender_may_be_shared, reason source_tag \(allowed\)/],
+    ['wrong-shared-reason', 'RF-10', /a refund to the sender with the confirmation is refused with sender_may_be_shared, reason source_tag \(reason source_unreadable\)/],
+    ['source-tag-hidden', 'RF-10', /is shown as a question to ask the customer \(the notice names none, the preview none\)/],
+    ['source-tag-filled-in', 'RF-10', /the tag is filled in nowhere: the refund would carry none \(\d+\)/],
     ['cancelled-executes', 'RF-13', /the finding after_cancel/],
     ['attach-wrong-hash', 'RF-13', /executed by the transaction the merchant named/],
     ['attach-says-reference', 'RF-13', /matched by attached, with the deviation after_cancel/],
@@ -218,6 +266,9 @@ describe('a shop that breaks a rule fails the case for it', () => {
     ['after-includes-before', 'RF-17', /and no other payment: not the one that was refunded \(2 finding/],
     ['payment-after-refund-twice', 'RF-17', /a second run of the scheduler records it no second time \(2 finding/],
     ['scheduler-settles', 'RF-17', /the scheduler does not mark the order paid either/],
+    ['task-does-not-sync', 'RF-17', /the scheduler records the late payment on the refund as the finding payment_after_refund/],
+    ['refresh-drops-hold', 'RF-17', /after the refresh the status still answers refund \(executed\) \(settled\)/],
+    ['sum-gone-after-refresh', 'RF-17', /with the late payment stored the status still names what arrived as amount_paid \(nothing;/],
     ['cancelled-order-not-refundable', 'RF-18', /refundable in full although the order is cancelled/],
     ['no-hold', 'RF-22', /the payment page shows that a refund is being processed/],
     ['hold-as-waiting', 'RF-22', /the status answers refund \(open\) \(waiting\)/],
@@ -229,7 +280,7 @@ describe('a shop that breaks a rule fails the case for it', () => {
   ];
 
   it.each(broken)('%s: %s', async (fault, id, says) => {
-    const shop = new RefundShop();
+    const shop = shopFor(id);
     shop.faults.add(fault);
     const { result } = await run(id, shop);
 
@@ -242,26 +293,32 @@ describe('a shop that breaks a rule fails the case for it', () => {
   });
 });
 
-describe('a refresh the shop throttled', () => {
-  it('is asked again until the late payment is listed', async () => {
+/**
+ * RF-17 runs the scheduled task before the merchant's refresh: the task has to read the
+ * receiving account itself, and a refresh would have stored the late payment for it.
+ */
+describe('the refresh in RF-17, after the scheduled task', () => {
+  it('lists the late payment the task stored, also when the shop throttled the refresh', async () => {
     const shop = new RefundShop();
-    shop.throttledRefreshes = 2;
-    // Time enough for any machine: the case ends with the third answer, not with the clock.
-    const { result } = await run('RF-17', shop, { timeoutMs: 60_000 });
+    shop.throttledRefreshes = 1;
+    const { result } = await run('RF-17', shop);
 
     expect(result.reason).toBeUndefined();
-    expect(shop.refreshes).toBe(3);
+    expect(shop.refreshes).toBe(1);
   });
 
-  it('fails the case when the payment never reaches the list', async () => {
+  it('comes too late to cover for a task that does not read the receiving account', async () => {
     const shop = new RefundShop();
-    shop.throttledRefreshes = Number.MAX_SAFE_INTEGER;
+    shop.faults.add('task-does-not-sync');
     const { result } = await run('RF-17', shop);
 
     expect(result.outcome).toBe('fail');
-    expect(result.reason).toMatch(/the shop lists the payment .* among what the order received/);
+    expect(result.reason).toMatch(/the scheduler records the late payment on the refund as the finding payment_after_refund/);
+    expect(shop.refreshes).toBe(0);
   });
+});
 
+describe('the list of received payments, read as stored', () => {
   it('is not asked for where the list is read as stored: one request, no waiting', async () => {
     const shop = new RefundShop();
     const { result } = await run('RF-08', shop);
@@ -286,11 +343,12 @@ describe('the refund cases and the run', () => {
     for (const id of AUTOMATED) {
       const spec = findCase(id)!;
       expect(spec.needsDriver, id).toContain('receivedPayments');
-      const shop = new RefundShop();
+      const shop = shopFor(id);
       const bare = { name: 'magento', configure: async () => {} } as never;
-      process.env.LEDGERDIRECT_TESTNET_XRPL_TREASURY_SEED = shop.customer.seed!;
+      process.env[treasurySeedVariable(shop.chain)] = shop.customer.seed!;
       const report = await runCases({ driver: bare, ledger: shop.ledger(), baseUrl: 'http://shop.invalid', caseIds: [id], timeoutMs: 50, version: 'test', log: () => {} });
       expect(report.results[0].outcome, id).toBe('skip');
+      expect(report.results[0].reason, id).toMatch(/the magento driver has no/);
     }
   });
 
@@ -299,7 +357,7 @@ describe('the refund cases and the run', () => {
     // one that names a method it never calls is skipped on a driver that could run it.
     const optional = ['receivedPayments', 'refundPreview', 'createRefund', 'refundStatus', 'cancelRefund', 'attachRefundHash', 'refundNotice'];
     for (const id of AUTOMATED) {
-      const shop = new RefundShop();
+      const shop = shopFor(id);
       const called = new Set<string>();
       const watched = new Proxy(shop.driver(), {
         get(target, property, receiver) {
@@ -316,6 +374,97 @@ describe('the refund cases and the run', () => {
       expect(result.outcome, id).toBe('pass');
       expect(optional.filter((method) => called.has(method)).sort(), id).toEqual([...(findCase(id)!.needsDriver ?? [])].sort());
     }
+  });
+});
+
+/**
+ * RF-05 and RF-06 change the customer's account: a trust line, a flag. They do it on an account
+ * of the case's own, never the treasury's, and send what it holds back afterwards.
+ */
+describe('the customer account of a case\'s own', () => {
+  it.each(OWN_CUSTOMER)('%s changes only that account, and sends it back to the treasury', async (id) => {
+    const shop = new RefundShop();
+    const { result } = await run(id, shop);
+
+    expect(result.outcome).toBe('pass');
+    const own = [...shop.own.keys()];
+    expect(own).toHaveLength(1);
+    expect(shop.accountChanges.map((change) => change.address)).toEqual(own);
+    expect(shop.swept).toEqual(own);
+  });
+
+  it.each(OWN_CUSTOMER)('%s sends it back also when the case fails', async (id) => {
+    const shop = new RefundShop();
+    shop.faults.add('sender-misread');
+    const { result } = await run(id, shop);
+
+    expect(result.outcome).toBe('fail');
+    expect(shop.swept).toEqual([...shop.own.keys()]);
+  });
+
+  it('RF-05 has the treasury send exactly what the order asks, and pays all of it: both count against the budget', async () => {
+    const shop = new RefundShop();
+    const { result, spent } = await run('RF-05', shop, { budget: 'RLUSD=2' });
+
+    expect(result.outcome).toBe('pass');
+    expect(spent).toEqual({ RLUSD: '2' });
+    const [own] = [...shop.own.values()];
+    expect(own.lines.has('RLUSD')).toBe(false);
+  });
+
+  it('RF-05 sends no token to an account for an order that is not quoted in it', async () => {
+    const shop = new RefundShop();
+    shop.faults.add('quotes-native');
+    const { spent } = await run('RF-05', shop);
+
+    expect(spent).toEqual({});
+  });
+});
+
+/**
+ * RF-17 reads the status once more after the refresh. Its refund is executed by then, so the
+ * case itself only ever takes the second branch; the first is tried here, against the shop in
+ * memory with a refund that is still open.
+ */
+describe('what the status names as amount_paid once a payment after a refund is stored', () => {
+  async function paidAgainWhileOpen(shop: RefundShop) {
+    const driver = shop.driver();
+    const ledger = shop.ledger();
+    const ctx = new CaseContext(driver, ledger, shop.customer.seed!, 50, () => {}, shop.shopConfig, shop.merchant.seed!);
+    const order = await driver.placeOrder('XRP');
+    const page = await driver.paymentPage(order);
+    const pay = (amount: string) => ledger.pay({ seed: shop.customer.seed!, to: page.destinationAccount, identifier: page.paymentIdentifier, amount, asset: 'XRP' });
+    const first = await pay('0.4');
+    await driver.status(order);
+    await driver.createRefund!(order, { sourceHash: first.hash, purpose: 'order_refund', everything: true, ownWalletConfirmed: true });
+    await pay('0.4');
+    await driver.receivedPayments!(order, { refresh: true });
+    return { ctx, status: await ctx.status(order) };
+  }
+
+  it('is all that arrived while the refund is open', async () => {
+    const { ctx, status } = await paidAgainWhileOpen(new RefundShop());
+
+    expect(status).toMatchObject({ state: 'refund', refund: 'open', amount_paid: 0.8 });
+    expect(() => expectArrived(ctx, status, '0.4', '0.8')).not.toThrow();
+  });
+
+  it('is not what is left after an open refund', async () => {
+    const shop = new RefundShop();
+    shop.faults.add('net-amount-paid');
+    const { ctx, status } = await paidAgainWhileOpen(shop);
+
+    expect(status).toMatchObject({ state: 'refund', refund: 'open', amount_paid: 0.4 });
+    expect(() => expectArrived(ctx, status, '0.4', '0.8')).toThrow(/while the refund is open the status names all that arrived as amount_paid, the late payment included \(0.4 of 0.8\)/);
+  });
+
+  it('may stay what arrived before once the refund is executed: the payment\'s record is closed', async () => {
+    const { ctx, status } = await paidAgainWhileOpen(new RefundShop());
+    const executed = { ...status, refund: 'executed' as const };
+
+    expect(() => expectArrived(ctx, { ...executed, amount_paid: 0.4 }, '0.4', '0.8')).not.toThrow();
+    expect(() => expectArrived(ctx, { ...executed, amount_paid: 0.8 }, '0.4', '0.8')).not.toThrow();
+    expect(() => expectArrived(ctx, { ...executed, amount_paid: null }, '0.4', '0.8')).toThrow(/still names what arrived as amount_paid \(nothing;/);
   });
 });
 
@@ -372,6 +521,29 @@ describe('the shop in memory', () => {
     expect(held).toEqual({ schema_version: 2, state: 'refund', base_asset: 'XRP', amount_requested: 0.8, amount_paid: 0.8, shortfall: null, seconds_left: null, refund: 'open', redirect: 'http://shop.invalid/pay' });
     expect(Object.keys(held)).toEqual([...SCHEMAS[2].keys, 'redirect']);
     expect(await readPlatformState(driver, order)).toMatchObject({ name: 'paid_partially', paid: false });
+  });
+
+  it('is a ledger for a case\'s own account too: a line is deleted at zero only, a flag refuses what it should, and nothing else is changed', async () => {
+    const shop = new RefundShop();
+    const ledger = shop.ledger();
+    await ledger.createFresh({ trustlines: true });
+    const own = await ledger.createFresh({ trustlines: true });
+    const bare = await ledger.createFresh({ trustlines: false });
+
+    expect((await ledger.pay({ seed: shop.customer.seed!, to: bare.address, amount: '1', asset: 'RLUSD' })).result).toBe('tecPATH_DRY');
+    expect((await ledger.pay({ seed: shop.customer.seed!, to: own.address, amount: '1', asset: 'RLUSD' })).validated).toBe(true);
+    expect((await ledger.pay({ seed: own.seed, to: shop.merchant.classicAddress, amount: '2', asset: 'RLUSD' })).result).toBe('tecPATH_PARTIAL');
+    await ledger.removeTrustline!(own.seed, 'RLUSD');
+    expect((await ledger.balances(own.address)).trustlines).toEqual(['RLUSD']);
+    await ledger.pay({ seed: own.seed, to: shop.merchant.classicAddress, identifier: '7', amount: '1', asset: 'RLUSD' });
+    await ledger.removeTrustline!(own.seed, 'RLUSD');
+    expect((await ledger.balances(own.address)).trustlines).toEqual([]);
+
+    await ledger.requireDestinationTag!(bare.seed);
+    expect((await ledger.pay({ seed: shop.customer.seed!, to: bare.address, amount: '1', asset: 'XRP' })).result).toBe('tecDST_TAG_NEEDED');
+    await expect(ledger.requireDestinationTag!(shop.customer.seed!)).rejects.toThrow(/no case's own account/);
+    await expect(ledger.removeTrustline!(shop.merchant.seed!, 'RLUSD')).rejects.toThrow(/no case's own account/);
+    expect(shop.accountChanges.map((change) => change.address)).toEqual([own.address, own.address, bare.address]);
   });
 
   it('knows the merchant\'s key and the customer\'s, and pays with no other', async () => {

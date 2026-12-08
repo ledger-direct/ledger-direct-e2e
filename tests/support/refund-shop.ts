@@ -1,6 +1,6 @@
 import { Wallet } from 'xrpl';
 import { decimalUnits, fromDecimalUnits } from '../../src/amounts.js';
-import type { Ledger, PaymentRequest, PaymentResult } from '../../src/chains/chain.js';
+import type { AccountSetResult, Balances, Ledger, PaymentRequest, PaymentResult, SweepResult } from '../../src/chains/chain.js';
 import { TESTNET_ISSUED } from '../../src/chains/xrpl/assets.js';
 import type { Driver, PaymentPageView, PlacedOrder, ReceivedPaymentView, RefundAnswer, RefundAsk, RefundNotice, RefundPreviewView, RefundRecord, RefundView, ShopConfig, StatusPayload } from '../../src/drivers/driver.js';
 
@@ -24,6 +24,13 @@ import type { Driver, PaymentPageView, PlacedOrder, ReceivedPaymentView, RefundA
  *
  * Its status is the core's (INVARIANTS.md, "Payment status"): schema 2, every key present, and a
  * hold passed first, so a held order is `refund` (`open` or `executed`) whatever arrived.
+ *
+ * The ledger knows, besides the two keys, the accounts a case makes for itself (createFresh after
+ * the run's receiving account): their trust lines, their balances in tokens and `RequireDest`.
+ * The shop asks it about the sender, as the core's preview does: a sender that requires a tag or
+ * a payment with a source tag is not paid back without one, and a token goes back only to an
+ * account with the trust line. On Xahau (`new RefundShop('XAHAU')`) the native asset is XAH and a
+ * refund's request names the network XAHAUTESTNET.
  */
 export type Fault =
   | 'no-booking' | 'books-again' | 'tag-zero' | 'mainnet-request' | 'no-reference' | 'no-hold' | 'paid-after-refund'
@@ -36,15 +43,27 @@ export type Fault =
   | 'hold-as-waiting' | 'hold-swapped' | 'refund-without-sum' | 'hold-without-redirect' | 'hold-after-cancel'
   | 'schema-1-with-refund-key' | 'schema-1-refund-state' | 'schema-2-without-refund'
   // Payments after a refund.
-  | 'no-payment-after-refund' | 'after-includes-before' | 'payment-after-refund-twice' | 'scheduler-settles';
+  | 'no-payment-after-refund' | 'after-includes-before' | 'payment-after-refund-twice' | 'scheduler-settles' | 'task-does-not-sync'
+  // What the status says once the merchant refreshed the list of received payments.
+  | 'refresh-drops-hold' | 'sum-gone-after-refresh' | 'net-amount-paid'
+  // The sender: its account and its payment, as the preview reads them (RF-05, RF-06, RF-10).
+  | 'sender-misread' | 'quotes-native' | 'trustline-not-checked' | 'trustline-without-asset' | 'preview-creates'
+  | 'require-dest-not-checked' | 'confirmation-overrides-sender' | 'wrong-shared-reason' | 'source-tag-not-checked' | 'source-tag-hidden' | 'source-tag-filled-in'
+  // Xahau (RF-09).
+  | 'xahau-request-on-xrpl'
+  // The ledger, not the shop: an account change that does not take.
+  | 'flag-refused' | 'trustline-stays';
 
 /** `ledger` is the ledger the payment is in: one per transaction, in the order they were sent. */
-interface Incoming { hash: string; amount: string; asset: string; sender: string; ledger: number }
+interface Incoming { hash: string; amount: string; asset: string; sender: string; ledger: number; sourceTag?: string }
 interface Outgoing { hash: string; to: string; tag?: string; amount: string; asset: string; invoiceId?: string; used: boolean }
 /** `payments` is what the shop has stored, `onLedger` what arrived: the first follows the second with a look at the ledger. */
 interface Order { id: string; reference: string; secret: string; asset: string; requested: string; tag: string; state: string; payments: Incoming[]; onLedger: Incoming[] }
 /** `createdLedger`: the newest ledger when the refund was created; a payment in it is before the refund. */
 interface Refund extends RefundRecord { orderId: string; sourceHash: string; assetCode: string; createdLedger: number }
+
+/** An account a case made for itself: its trust lines with their balances, and `RequireDest`. */
+interface OwnAccount { wallet: Wallet; requireDest: boolean; lines: Map<string, bigint> }
 
 const OPEN = ['open', 'paid_partially'];
 const units = (amount: string): bigint => {
@@ -58,6 +77,13 @@ export class RefundShop {
   // Fresh random wallets only — never anything derived from a real seed.
   readonly merchant = Wallet.generate();
   readonly customer = Wallet.generate();
+  /** The accounts the cases made for themselves, by address. */
+  readonly own = new Map<string, OwnAccount>();
+  /** Every change of an account (a flag, a trust line), with the account it was signed for. */
+  readonly accountChanges: { address: string; change: string }[] = [];
+  /** The accounts swept back to the treasury, in order. */
+  readonly swept: string[] = [];
+  readonly nativeAsset: string;
   /** An account that is neither: where a shop with the fault `refund-to-third` sends a refund. */
   readonly third = Wallet.generate().classicAddress;
   readonly faults = new Set<Fault>();
@@ -83,41 +109,114 @@ export class RefundShop {
   private ledgerIndex = 0;
   private clock = 1_800_000_000;
 
-  readonly shopConfig: ShopConfig = { chain: 'XRPL', destinationAccount: this.merchant.classicAddress, network: 'testnet', assets: ['XRP', 'RLUSD'], quoteExpirySeconds: 300 };
+  readonly shopConfig: ShopConfig;
+  /** Whether the run's receiving account was handed out: the first createFresh() is the run's, every later one a case's own. */
+  private receivingHandedOut = false;
+  /** Orders whose received payments were refreshed with a look at the ledger. */
+  private readonly refreshed = new Set<string>();
+
+  constructor(readonly chain: 'XRPL' | 'XAHAU' = 'XRPL') {
+    this.nativeAsset = chain === 'XAHAU' ? 'XAH' : 'XRP';
+    this.shopConfig = { chain, destinationAccount: this.merchant.classicAddress, network: 'testnet', assets: this.assetCodes(), quoteExpirySeconds: 300 };
+  }
+
+  /** The chain's assets: on the XRP Ledger XRP and RLUSD, on Xahau XAH alone. */
+  private assetCodes(): string[] {
+    return this.chain === 'XAHAU' ? ['XAH'] : ['XRP', 'RLUSD'];
+  }
 
   private hex(length: number): string {
     return (++this.counter).toString(16).toUpperCase().padStart(length, '0');
   }
 
   ledger(): Ledger {
+    const issued = (code: string): boolean => code !== this.nativeAsset;
+    const result = (hash: string, code: string): AccountSetResult => ({ hash, result: code, explorer: `https://explorer.invalid/${hash}` });
     return {
-      chain: 'XRPL',
-      nativeAsset: 'XRP',
-      assets: () => [{ code: 'XRP', native: true }, { code: 'RLUSD', native: false, issuer: 'rIssuer' }],
-      createFresh: async () => ({ address: this.merchant.classicAddress, seed: this.merchant.seed!, trustlines: {} }),
+      chain: this.chain,
+      nativeAsset: this.nativeAsset,
+      assets: () => this.assetCodes().map((code) => (issued(code) ? { code, native: false, issuer: TESTNET_ISSUED.RLUSD.issuer } : { code, native: true })),
+      createFresh: async (options: { trustlines?: boolean } = {}) => {
+        if (!this.receivingHandedOut) {
+          this.receivingHandedOut = true;
+          return { address: this.merchant.classicAddress, seed: this.merchant.seed!, trustlines: {} };
+        }
+        const wallet = Wallet.generate();
+        const lines = new Map(options.trustlines ? this.assetCodes().filter(issued).map((code) => [code, 0n] as const) : []);
+        this.own.set(wallet.classicAddress, { wallet, requireDest: false, lines });
+        return { address: wallet.classicAddress, seed: wallet.seed!, trustlines: Object.fromEntries([...lines.keys()].map((code) => [code, 'tesSUCCESS'])) };
+      },
       addressOf: (seed: string) => this.signer(seed).classicAddress,
+      balances: async (address: string): Promise<Balances> => {
+        const account = this.own.get(address);
+        const lines = account ? [...account.lines] : this.assetCodes().filter(issued).map((code) => [code, 0n] as const);
+        return { address, native: '100', tokens: Object.fromEntries(lines.map(([code, units]) => [code, text(units)])), trustlines: lines.map(([code]) => code) };
+      },
       pay: async (request: PaymentRequest): Promise<PaymentResult> => {
         const signer = this.signer(request.seed);
         const hash = this.hex(64);
+        const failed = (code: string): PaymentResult => ({ hash, result: code, validated: false, delivered: null, explorer: `https://explorer.invalid/${hash}`, from: signer.classicAddress });
+        // What the ledger refuses: a token from an account that does not hold it, to one without the line, a payment without the tag an account requires.
+        const from = this.own.get(signer.classicAddress);
+        const to = this.own.get(request.to);
+        if (to?.requireDest && request.identifier === undefined) return failed('tecDST_TAG_NEEDED');
+        if (issued(request.asset)) {
+          if (from && (from.lines.get(request.asset) ?? 0n) < units(request.amount)) return failed('tecPATH_PARTIAL');
+          if (to && !to.lines.has(request.asset)) return failed('tecPATH_DRY');
+          if (from) from.lines.set(request.asset, (from.lines.get(request.asset) as bigint) - units(request.amount));
+          if (to) to.lines.set(request.asset, (to.lines.get(request.asset) as bigint) + units(request.amount));
+        }
         const ledger = ++this.ledgerIndex;
         if (signer === this.merchant) {
           this.signedByMerchant.push(request);
           this.outgoing.push({ hash, to: request.to, tag: request.identifier, amount: request.amount, asset: request.asset, invoiceId: request.invoiceId, used: false });
         } else {
           const order = [...this.orders.values()].find((o) => o.tag === request.identifier && request.to === this.merchant.classicAddress);
-          order?.onLedger.push({ hash, amount: request.amount, asset: request.asset, sender: this.customer.classicAddress, ledger });
+          const sender = this.faults.has('sender-misread') ? this.customer.classicAddress : signer.classicAddress;
+          order?.onLedger.push({ hash, amount: request.amount, asset: request.asset, sender, ledger, ...(request.sourceTag === undefined ? {} : { sourceTag: request.sourceTag }) });
         }
         return { hash, result: 'tesSUCCESS', validated: true, delivered: request.amount, explorer: `https://explorer.invalid/${hash}`, from: signer.classicAddress };
+      },
+      requireDestinationTag: async (seed: string): Promise<AccountSetResult> => {
+        const account = this.ownAccount(seed, 'RequireDest');
+        if (!this.faults.has('flag-refused')) account.requireDest = true;
+        return result(this.hex(64), this.faults.has('flag-refused') ? 'tecNO_PERMISSION' : 'tesSUCCESS');
+      },
+      removeTrustline: async (seed: string, asset: string): Promise<AccountSetResult> => {
+        const account = this.ownAccount(seed, `${asset} trust line`);
+        // The ledger deletes a line at a balance of zero only; one that holds tokens stays, with a limit of zero.
+        if (account.lines.get(asset) === 0n && !this.faults.has('trustline-stays')) account.lines.delete(asset);
+        return result(this.hex(64), 'tesSUCCESS');
+      },
+      sweep: async (seed: string, to: string): Promise<SweepResult> => {
+        const from = this.signer(seed);
+        if (from === this.customer || to !== this.customer.classicAddress) throw new Error('fake ledger: a sweep goes from a throwaway account to the treasury');
+        this.swept.push(from.classicAddress);
+        const account = this.own.get(from.classicAddress);
+        const tokens = Object.fromEntries([...(account?.lines ?? [])].filter(([, held]) => held > 0n).map(([code, held]) => [code, text(held)]));
+        for (const code of Object.keys(tokens)) account?.lines.set(code, 0n);
+        return { native: '98', tokens, hashes: [], failed: [] };
       },
       close: async () => {},
     } as unknown as Ledger;
   }
 
-  /** The two keys of this world. Any other is a mistake in a case or a test, and nothing is paid with it. */
+  /** The keys of this world: the merchant's, the customer's (the treasury) and the cases' own. Any other is a mistake, and nothing is paid with it. */
   private signer(seed: string): Wallet {
     if (seed === this.merchant.seed) return this.merchant;
     if (seed === this.customer.seed) return this.customer;
-    throw new Error('fake ledger: a seed that is neither the merchant\'s nor the customer\'s');
+    const own = [...this.own.values()].find((account) => account.wallet.seed === seed);
+    if (own) return own.wallet;
+    throw new Error('fake ledger: a seed that is neither the merchant\'s nor the customer\'s nor a case\'s own');
+  }
+
+  /** An account change is for a case's own account only: the treasury and the receiving account are never changed. */
+  private ownAccount(seed: string, change: string): OwnAccount {
+    const address = this.signer(seed).classicAddress;
+    const account = this.own.get(address);
+    if (!account) throw new Error(`fake ledger: ${change} asked for ${address}, which is no case's own account`);
+    this.accountChanges.push({ address, change });
+    return account;
   }
 
   /* ---------- what the shop knows ---------- */
@@ -144,6 +243,8 @@ export class RefundShop {
   /** A refund of the order's money that is not cancelled holds the order: an open one, else the newest executed one. */
   private holding(order: Order): Refund | undefined {
     if (this.faults.has('no-hold')) return undefined;
+    // A refresh that lifts the hold: the order is answered as if no refund held it.
+    if (this.faults.has('refresh-drops-hold') && this.refreshed.has(order.id)) return undefined;
     const held = this.refundsOf(order).filter((r) => r.purpose === 'order_refund' && r.status !== 'cancelled');
     return held.find((r) => r.status === 'awaiting_execution') ?? held[held.length - 1];
   }
@@ -235,7 +336,20 @@ export class RefundShop {
     const amount = ask.everything ? (limit ?? '0') : (ask.amount ?? '');
     if (decimalUnits(amount) === null || units(amount) === 0n) block('amount_invalid');
     else if (!this.faults.has('no-cap') && units(amount) > units(limit ?? '0')) block(ask.purpose === 'surplus_return' ? 'amount_exceeds_surplus' : 'amount_exceeds_refundable');
-    if (ask.ownWalletConfirmed !== true) block('confirmation_required');
+    // The sender's account and its payment, as the ledger has them now (core INVARIANTS.md, "Refund", the destination table).
+    const sender = this.own.get(payment.sender);
+    const token = payment.asset !== this.nativeAsset ? TESTNET_ISSUED[payment.asset as keyof typeof TESTNET_ISSUED] : undefined;
+    if (token && sender && !sender.lines.has(payment.asset) && !this.faults.has('trustline-not-checked')) {
+      notices.push({ code: 'trustline_missing', blocks: true, context: this.faults.has('trustline-without-asset') ? {} : { currency: token.currency, issuer: token.issuer } });
+    }
+    const confirmed = ask.ownWalletConfirmed === true;
+    const requiresTag = sender?.requireDest === true && !this.faults.has('require-dest-not-checked');
+    const sourceTag = this.faults.has('source-tag-not-checked') ? undefined : payment.sourceTag;
+    const reason = confirmed && this.faults.has('confirmation-overrides-sender') ? undefined : requiresTag ? 'requires_tag' : sourceTag !== undefined ? 'source_tag' : undefined;
+    if (reason !== undefined) {
+      const shown = payment.sourceTag === undefined || this.faults.has('source-tag-hidden') ? {} : { source_tag: payment.sourceTag };
+      notices.push({ code: 'sender_may_be_shared', blocks: true, context: { sender: payment.sender, reason: this.faults.has('wrong-shared-reason') ? 'source_unreadable' : reason, ...shown } });
+    } else if (!confirmed) block('confirmation_required');
     const before = this.outgoing.find((o) => !o.used && o.to === payment.sender);
     if (before && !this.faults.has('no-paid-before')) notices.push({ code: 'paid_before', blocks: false, context: { hash: before.hash, amount: before.amount } });
     return { notices, amount, payment };
@@ -246,10 +360,29 @@ export class RefundShop {
     let paymentUri: string | null = null;
     if (refund.status === 'awaiting_execution') {
       const token = this.faults.has('request-in-token') ? [`currency=${TESTNET_ISSUED.RLUSD.currency}`, `issuer=${TESTNET_ISSUED.RLUSD.issuer}`] : [];
-      const query = [`to=${refund.destination}`, ...(this.faults.has('tag-zero') ? ['dt=0'] : []), `amount=${refund.amount}`, ...token, ...(this.faults.has('no-reference') ? [] : [`invoiceid=${refund.reference}`]), `network=${this.faults.has('mainnet-request') ? 'MAINNET' : 'TESTNET'}`];
+      const query = [`to=${refund.destination}`, ...(this.faults.has('tag-zero') ? ['dt=0'] : []), `amount=${refund.amount}`, ...token, ...(this.faults.has('no-reference') ? [] : [`invoiceid=${refund.reference}`]), `network=${this.network()}`];
       paymentUri = `https://xrplf.org//send?${query.join('&')}`;
     }
     return { ...structuredClone(record), paymentUri };
+  }
+
+  /** The network key of a refund's request: the chain's testnet, or what a broken shop names. */
+  private network(): string {
+    if (this.faults.has('mainnet-request')) return 'MAINNET';
+    return this.chain === 'XAHAU' && !this.faults.has('xahau-request-on-xrpl') ? 'XAHAUTESTNET' : 'TESTNET';
+  }
+
+  /** Stores a refund of the payment, awaiting execution. */
+  private store(order: Order, purpose: RefundAsk['purpose'], payment: Incoming, amount: string, destination: string): Refund {
+    const refund: Refund = {
+      id: this.hex(32).toLowerCase(), status: 'awaiting_execution', purpose, amount, asset: { native: payment.asset === this.nativeAsset, currency: payment.asset, issuer: null },
+      destination, destinationTag: null, reference: this.hex(64), payingAccount: this.merchant.classicAddress,
+      execution: null, bookedAt: null, bookingNote: null, findings: [], orderId: order.id, sourceHash: payment.hash, assetCode: payment.asset,
+      createdLedger: this.ledgerIndex,
+    };
+    this.refunds.set(refund.id, refund);
+    this.created++;
+    return refund;
   }
 
   /** The look at the paying account: every outgoing payment not seen yet is held against the refunds. */
@@ -308,9 +441,11 @@ export class RefundShop {
     return {
       name: 'shopware',
       configure: async () => {},
-      placeOrder: async (asset: string): Promise<PlacedOrder> => {
+      placeOrder: async (asked: string): Promise<PlacedOrder> => {
         const id = shop.hex(32).toLowerCase();
-        const order: Order = { id, reference: `1${shop.counter}`, secret: 'the-code', asset, requested: asset === 'XRP' ? '0.8' : '1.00', tag: String(1000 + shop.counter), state: 'open', payments: [], onLedger: [] };
+        // A shop that quotes in its native asset whatever was asked for.
+        const asset = shop.faults.has('quotes-native') ? shop.nativeAsset : asked;
+        const order: Order = { id, reference: `1${shop.counter}`, secret: 'the-code', asset, requested: asset === shop.nativeAsset ? '0.8' : '1.00', tag: String(1000 + shop.counter), state: 'open', payments: [], onLedger: [] };
         shop.orders.set(id, order);
         return { id, reference: order.reference, secret: order.secret };
       },
@@ -342,9 +477,12 @@ export class RefundShop {
         } else if (hold !== undefined) {
           // A hold is passed first: whatever arrived, the order is `refund`, and nothing is asked for.
           const swapped = hold === 'open' ? 'executed' : 'open';
+          // What is left after the refund instead of what arrived.
+          const net = received - shop.refundsOf(order).filter((r) => r.purpose === 'order_refund' && r.status !== 'cancelled').reduce((sum, r) => sum + units(r.status === 'executed' ? (r.execution?.deliveredAmount ?? r.amount) : r.amount), 0n);
+          const sumGone = shop.faults.has('refund-without-sum') || (shop.faults.has('sum-gone-after-refresh') && shop.refreshed.has(order.id));
           answer = {
             state: 'refund',
-            amount_paid: shop.faults.has('refund-without-sum') ? null : arrived,
+            amount_paid: sumGone ? null : shop.faults.has('net-amount-paid') ? Number(text(net)) : arrived,
             shortfall: null,
             refund: shop.faults.has('hold-swapped') ? swapped : hold,
             ...(shop.faults.has('hold-without-redirect') ? {} : { redirect: away }),
@@ -383,7 +521,7 @@ export class RefundShop {
           // The receiving account of an order with a refund is read first, then the core looks for payments after it.
           for (const order of shop.orders.values()) {
             if (shop.refundsOf(order).length === 0) continue;
-            shop.sync(order);
+            if (!shop.faults.has('task-does-not-sync')) shop.sync(order);
             if (!shop.faults.has('no-payment-after-refund')) shop.lookForPaymentsAfter(order);
           }
         }
@@ -407,6 +545,7 @@ export class RefundShop {
           // A throttled refresh is no look at the ledger: it answers what was stored before.
           if (shop.throttledRefreshes > 0) shop.throttledRefreshes--;
           else {
+            shop.refreshed.add(order.id);
             shop.sync(order);
             shop.settle(order);
             if (shop.faults.has('refresh-settles') && shop.received(order) >= units(order.requested)) order.state = 'paid';
@@ -418,8 +557,17 @@ export class RefundShop {
         }));
       },
       refundPreview: async (placed: PlacedOrder, ask: RefundAsk): Promise<RefundPreviewView> => {
-        const { notices, amount, payment } = shop.assess(shop.order(placed), ask);
-        return { allowed: !notices.some((n) => n.blocks), notices, amount, destination: payment?.sender ?? null, destinationTag: null };
+        const order = shop.order(placed);
+        const { notices, amount, payment } = shop.assess(order, ask);
+        // A preview that stores what it was asked about.
+        if (shop.faults.has('preview-creates') && payment) shop.store(order, ask.purpose, payment, amount ?? payment.amount, payment.sender);
+        const sourceTag = payment?.sourceTag ?? null;
+        return {
+          allowed: !notices.some((n) => n.blocks), notices, amount, destination: payment?.sender ?? null,
+          // A preview that fills in the source tag as the refund's tag, or does not show it.
+          destinationTag: shop.faults.has('source-tag-filled-in') ? sourceTag : null,
+          sourceTag: shop.faults.has('source-tag-hidden') ? null : sourceTag,
+        };
       },
       createRefund: async (placed: PlacedOrder, ask: RefundAsk): Promise<RefundAnswer> => {
         const order = shop.order(placed);
@@ -429,15 +577,7 @@ export class RefundShop {
         const destination = shop.faults.has('refund-to-third') ? shop.third : payment.sender;
         const same = [...shop.refunds.values()].some((r) => r.status === 'awaiting_execution' && r.destination === destination && r.assetCode === payment.asset && units(r.amount) === units(amount));
         if (same && !shop.faults.has('no-duplicate-lock')) return { refused: [{ code: 'duplicate_open_refund', blocks: true, context: {} }] };
-        const refund: Refund = {
-          id: shop.hex(32).toLowerCase(), status: 'awaiting_execution', purpose: ask.purpose, amount, asset: { native: payment.asset === 'XRP', currency: payment.asset, issuer: null },
-          destination, destinationTag: null, reference: shop.hex(64), payingAccount: shop.merchant.classicAddress,
-          execution: null, bookedAt: null, bookingNote: null, findings: [], orderId: order.id, sourceHash: payment.hash, assetCode: payment.asset,
-          createdLedger: shop.ledgerIndex,
-        };
-        shop.refunds.set(refund.id, refund);
-        shop.created++;
-        return { refund: shop.view(refund) };
+        return { refund: shop.view(shop.store(order, ask.purpose, payment, amount, destination)) };
       },
       refundStatus: async (refundId: string) => {
         shop.statusRequests++;

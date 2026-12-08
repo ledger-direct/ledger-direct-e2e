@@ -91,7 +91,11 @@ describe('the core\'s refund payload', () => {
 
   it('reads a preview, and refuses one that says "allowed" beside a notice that blocks', () => {
     const preview = { allowed: false, notices: [{ code: 'purpose_not_allowed', blocks: true, context: [] }], amount: null, limit: null, destination: CUSTOMER, destination_tag: null, destination_origin: 'sender', paying_account: MERCHANT, needs_own_wallet_confirmation: true, source_tag: null };
-    expect(readPreview(preview)).toEqual({ allowed: false, notices: [{ code: 'purpose_not_allowed', blocks: true, context: {} }], amount: null, destination: CUSTOMER, destinationTag: null });
+    expect(readPreview(preview)).toEqual({ allowed: false, notices: [{ code: 'purpose_not_allowed', blocks: true, context: {} }], amount: null, destination: CUSTOMER, destinationTag: null, sourceTag: null });
+    // A source tag is shown as a question to ask, beside a refund that carries none.
+    expect(readPreview({ ...preview, source_tag: '4711' })).toMatchObject({ destinationTag: null, sourceTag: '4711' });
+    const { source_tag: _left, ...older } = preview;
+    expect(() => readPreview(older)).toThrow(/preview\.source_tag is not a text/);
     expect(readPreview({ ...preview, allowed: true, notices: [], amount: { value: '10', currency: null, issuer: null } }).amount).toBe('10');
     expect(() => readPreview({ ...preview, allowed: true })).toThrow(/preview\.allowed/);
     expect(() => readPreview({ ...preview, notices: [] })).toThrow(/preview\.allowed/);
@@ -282,7 +286,7 @@ describe('the Shopware driver and the refund routes', () => {
 
     const preview = await driver().refundPreview(ORDER, { sourceHash: SOURCE, purpose: 'order_refund', everything: true });
 
-    expect(preview).toEqual({ allowed: true, notices: [{ code: 'paid_before', blocks: false, context: { hash: EXECUTION } }], amount: '10', destination: CUSTOMER, destinationTag: null });
+    expect(preview).toEqual({ allowed: true, notices: [{ code: 'paid_before', blocks: false, context: { hash: EXECUTION } }], amount: '10', destination: CUSTOMER, destinationTag: null, sourceTag: null });
     expect(calls.find((c) => c.path.endsWith('/preview'))!.body).toEqual({ orderTransactionId: TRANSACTION, sourceHash: SOURCE, purpose: 'order_refund', everything: true });
     expect(calls.filter((c) => c.method === 'POST').map((c) => c.path)).toEqual(['/api/_action/ledger-direct/refund/preview']);
   });

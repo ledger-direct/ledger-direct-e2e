@@ -121,6 +121,23 @@ export function refundAsset(asset: { native: boolean; currency: string; issuer: 
   return assetOf(asset.currency, asset.issuer, profile);
 }
 
+/**
+ * The issued asset a notice names with `currency` and `issuer` in its context (`trustline_missing`), as
+ * this chain's asset code; null when the context names no such pair or one the chain's testnet setup
+ * does not have.
+ */
+export function issuedAssetNamed(context: Record<string, unknown>, chain: ChainId): string | null {
+  const profile = PROFILES[chain];
+  const { currency, issuer } = context;
+  if (!profile || typeof currency !== 'string' || typeof issuer !== 'string') return null;
+  try {
+    return assetOf(currency, issuer, profile);
+  } catch (error) {
+    if (error instanceof RefundRequestError) return null;
+    throw error;
+  }
+}
+
 /** The native asset for a request without `currency` and `issuer`, else the issued asset that has both. */
 function assetOf(currency: string | undefined, issuer: string | undefined, profile: XrplProfile): string {
   if (currency === undefined && issuer === undefined) return profile.nativeAsset;

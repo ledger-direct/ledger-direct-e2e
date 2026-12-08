@@ -1,23 +1,27 @@
+import { randomInt } from 'node:crypto';
 import { amountValue, decimalUnits, halfOf, sameDecimal, sumDecimals } from '../amounts.js';
 import type { PaymentResult } from '../chains/chain.js';
-import type { Driver, PaymentPageView, PlacedOrder, ReceivedPaymentView, RefundAnswer, RefundAsk, RefundView } from '../drivers/driver.js';
+import type { Driver, PaymentPageView, PlacedOrder, ReceivedPaymentView, RefundAnswer, RefundAsk, RefundNotice, RefundPreviewView, RefundView, StatusPayload } from '../drivers/driver.js';
 import { readPlatformState } from '../drivers/platform.js';
 import type { CaseRunner } from './cases.js';
 import { CaseContext, type MerchantPayment, sleep } from './context.js';
-import { parseRefundRequest, refundAsset } from './refund-request.js';
+import { issuedAssetNamed, parseRefundRequest, refundAsset } from './refund-request.js';
 
 /**
- * The refund cases (core docs/manual-tests/refund.md), for a native asset.
+ * The refund cases (core docs/manual-tests/refund.md).
  *
  * **LedgerDirect never sends.** In every case the shop only hands out a payment request;
  * the harness plays the merchant and signs it from the shop's receiving account. What it
  * signs is what the request says (refund-request.ts): the cases compute no amount of a
- * refund, they read it. The two numbers a case does make up are the ones a person would:
- * "half of it", and "half a coin too much".
+ * refund, they read it. The numbers a case does make up are the ones a person would: "half
+ * of it", "half a coin too much", and a customer's number at an exchange (RF-10's source tag).
  *
  * Reading a refund's status makes the shop look at the ledger and book what it finds, so a
  * case that is about what the shop does by itself (RF-15) reads the list of received
  * payments instead, which asks no node and books nothing.
+ *
+ * A case that changes the customer's account (RF-05: a trust line, RF-06: a flag) pays from
+ * an account of its own (CaseContext.withOwnCustomer), never from the treasury.
  */
 
 /** How long the cases wait between two looks; a test sets both to nothing. */
@@ -42,31 +46,25 @@ function shop(ctx: CaseContext): RefundDriver {
   return ctx.driver as RefundDriver;
 }
 
-/** An order paid in full in the native asset, with the payment that settled it. */
-async function settledOrder(ctx: CaseContext): Promise<{ order: PlacedOrder; page: PaymentPageView; paid: PaymentResult }> {
-  const { order, page } = await ctx.placeOrder(ctx.ledger.nativeAsset);
-  const paid = await ctx.pay(page, page.amountDisplayed);
+/**
+ * An order paid in full, with the payment that settled it: in the native asset by the run's
+ * customer, unless the case names the asset and who pays.
+ */
+async function settledOrder(ctx: CaseContext, options: { asset?: string; pay?: (page: PaymentPageView) => Promise<PaymentResult> } = {}): Promise<{ order: PlacedOrder; page: PaymentPageView; paid: PaymentResult }> {
+  const asset = options.asset ?? ctx.ledger.nativeAsset;
+  const { order, page } = await ctx.placeOrder(asset);
+  const paid = await (options.pay ?? ((p) => ctx.pay(p, p.amountDisplayed)))(page);
   const settled = await ctx.pollUntil(order, (s) => s.redirect !== undefined, 'the order to settle', pace.orderPollMs);
   ctx.expect(settled.state === 'settled', 'the order is settled');
   return { order, page, paid };
 }
 
 /**
- * The payment in the shop's list of what the order received.
- *
- * With `refresh` the shop is asked to fetch what is on the ledger first, for a payment on an
- * order nothing polls any more. The shop reads a receiving account at most every few seconds,
- * so a refresh right after another look answers what was stored before: it is asked again
- * until the payment is there or the case's time is up.
+ * The payment in the shop's list of what the order received. With `refresh` the shop is asked
+ * to fetch what is on the ledger first, as the merchant's button does.
  */
 async function received(ctx: CaseContext, order: PlacedOrder, hash: string, options: { refresh?: boolean } = {}): Promise<ReceivedPaymentView> {
-  const deadline = Date.now() + ctx.timeoutMs;
-  let payment: ReceivedPaymentView | undefined;
-  do {
-    payment = (await shop(ctx).receivedPayments(order, options)).find((p) => p.hash === hash);
-    if (payment !== undefined || !options.refresh) break;
-    await sleep(pace.refundPollMs);
-  } while (Date.now() < deadline);
+  const payment = (await shop(ctx).receivedPayments(order, options)).find((p) => p.hash === hash);
   ctx.expect(payment !== undefined, `the shop lists the payment ${hash.slice(0, 8)}… among what the order received`);
   return payment as ReceivedPaymentView;
 }
@@ -142,29 +140,67 @@ async function platform(ctx: CaseContext, order: PlacedOrder): Promise<{ paid: b
   return { paid: state.paid, incomplete: state.incomplete, refunded: state.refunded, name: state.name };
 }
 
+/** The codes that block a preview, or "allowed". */
+function blocking(preview: RefundPreviewView): string {
+  return preview.notices.filter((n) => n.blocks).map((n) => n.code).join(', ') || 'allowed';
+}
+
+/**
+ * A preview of a refund to the sender without a tag, refused because the sender may be an
+ * account many customers share (core INVARIANTS.md, "Refund", the destination table): the
+ * notice `sender_may_be_shared` with its reason.
+ */
+function sharedSender(ctx: CaseContext, preview: RefundPreviewView, reason: string, what: string): RefundNotice {
+  const notice = preview.notices.find((n) => n.blocks && n.code === 'sender_may_be_shared');
+  ctx.expect(notice?.context.reason === reason, `${what} is refused with sender_may_be_shared, reason ${reason} (${notice ? `reason ${String(notice.context.reason)}` : blocking(preview)})`);
+  return notice as RefundNotice;
+}
+
+/**
+ * What the status names as `amount_paid` once a payment that came after a refund is stored
+ * (RF-17, after the refresh): what arrived, never what is left after the refund. While the
+ * refund is open, the order's payment is still open and the late payment is stored with it:
+ * `amount_paid` is all that arrived. Once the refund is executed and booked the payment is
+ * closed, and no look at the ledger writes into its record any more: `amount_paid` may still
+ * be what arrived before, and the late payment shows as a finding and in the list of received
+ * payments.
+ */
+export function expectArrived(ctx: CaseContext, status: StatusPayload, before: string, all: string): void {
+  const paid = amountValue(status.amount_paid);
+  if (status.refund === 'open') {
+    ctx.expect(paid !== null && sameDecimal(paid, all), `while the refund is open the status names all that arrived as amount_paid, the late payment included (${paid ?? 'nothing'} of ${all})`);
+  } else {
+    ctx.expect(paid !== null && (sameDecimal(paid, before) || sameDecimal(paid, all)), `with the late payment stored the status still names what arrived as amount_paid (${paid ?? 'nothing'}; ${before} before the refund, ${all} with the late payment)`);
+  }
+}
+
+/** RF-01, and RF-09 on Xahau: a whole payment goes back to the sender. `request` looks at the refund's request before it is signed. */
+async function wholePaymentBack(ctx: CaseContext, request?: (refund: RefundView) => void): Promise<void> {
+  const { order, paid } = await settledOrder(ctx);
+  const payment = await received(ctx, order, paid.hash);
+  ctx.expect(payment.sender === ctx.customerAccount, 'the shop names the customer as the sender');
+
+  const refund = await create(ctx, order, { sourceHash: paid.hash, purpose: 'order_refund', everything: true, ownWalletConfirmed: true });
+  ctx.expect(refund.destination === ctx.customerAccount && refund.destinationTag === null, 'the refund goes to the sender, without a tag');
+  ctx.expect(sameDecimal(refund.amount, payment.amount), `the refund asks for all the payment delivered (${refund.amount} of ${payment.amount})`);
+  request?.(refund);
+  const signed = requestOf(ctx, refund);
+  ctx.expect(signed.identifier === undefined, 'the request has no dt: a refund without a tag must not get tag 0');
+
+  const { executed } = await payAndWait(ctx, refund);
+  ctx.expect(executed.execution?.matchedBy === 'reference' && executed.execution.deviations.length === 0, 'matched by its reference, without a deviation');
+  ctx.expect(executed.paymentUri === null, 'an executed refund is not offered for signing again');
+  await expectBookedOnce(ctx, executed);
+  ctx.expect((await platform(ctx, order)).refunded === 'full', 'the order shows as refunded');
+}
+
 function refusedWith(ctx: CaseContext, answer: RefundAnswer, code: string, what: string): void {
   const codes = (answer.refused ?? []).filter((n) => n.blocks).map((n) => n.code);
   ctx.expect(answer.refund === undefined && codes.includes(code), `${what} is refused with ${code}${answer.refund ? ' (it was created)' : codes.length > 0 ? ` (refused with ${codes.join(', ')})` : ''}`);
 }
 
 export const REFUND_RUNNERS: Record<string, CaseRunner> = {
-  'RF-01': async (ctx) => {
-    const { order, paid } = await settledOrder(ctx);
-    const payment = await received(ctx, order, paid.hash);
-    ctx.expect(payment.sender === ctx.customerAccount, 'the shop names the customer as the sender');
-
-    const refund = await create(ctx, order, { sourceHash: paid.hash, purpose: 'order_refund', everything: true, ownWalletConfirmed: true });
-    ctx.expect(refund.destination === ctx.customerAccount && refund.destinationTag === null, 'the refund goes to the sender, without a tag');
-    ctx.expect(sameDecimal(refund.amount, payment.amount), `the refund asks for all the payment delivered (${refund.amount} of ${payment.amount})`);
-    const request = requestOf(ctx, refund);
-    ctx.expect(request.identifier === undefined, 'the request has no dt: a refund without a tag must not get tag 0');
-
-    const { executed } = await payAndWait(ctx, refund);
-    ctx.expect(executed.execution?.matchedBy === 'reference' && executed.execution.deviations.length === 0, 'matched by its reference, without a deviation');
-    ctx.expect(executed.paymentUri === null, 'an executed refund is not offered for signing again');
-    await expectBookedOnce(ctx, executed);
-    ctx.expect((await platform(ctx, order)).refunded === 'full', 'the order shows as refunded');
-  },
+  'RF-01': (ctx) => wholePaymentBack(ctx),
 
   'RF-02': async (ctx) => {
     const { order, paid } = await settledOrder(ctx);
@@ -231,6 +267,53 @@ export const REFUND_RUNNERS: Record<string, CaseRunner> = {
     ctx.expect(after.name === before.name && after.refunded === false, `the order's state does not change (${before.name ?? '?'} → ${after.name ?? '?'})`);
   },
 
+  'RF-05': async (ctx) => {
+    const token = ctx.ledger.assets().find((a) => !a.native)?.code;
+    if (token === undefined) throw new Error(`${ctx.ledger.chain} has no issued asset to quote the order in`);
+    // The account is made before the order: the faucet and its trust lines take time a quote does not have.
+    await ctx.withOwnCustomer({ trustlines: true }, async (customer) => {
+      const { order, paid } = await settledOrder(ctx, {
+        asset: token,
+        pay: async (page) => {
+          ctx.expect(page.asset === token, `the order is quoted in ${token} (${page.asset})`);
+          // Exactly what the order asks for, and all of it paid: the ledger deletes a trust line only at a balance of zero.
+          await customer.fund(page.amountDisplayed, token);
+          return customer.pay(page, page.amountDisplayed, token);
+        },
+      });
+      const payment = await received(ctx, order, paid.hash);
+      ctx.expect(payment.sender === customer.address, 'the shop names the case\'s own customer as the sender');
+
+      await customer.removeTrustline(token);
+      const lines = (await ctx.ledger.balances(customer.address)).trustlines;
+      ctx.expect(!lines.includes(token), `the customer's ${token} trust line is gone from the ledger (lines: ${lines.join(', ') || 'none'})`);
+
+      const preview = await shop(ctx).refundPreview(order, { sourceHash: paid.hash, purpose: 'order_refund', everything: true, ownWalletConfirmed: true });
+      const missing = preview.notices.find((n) => n.blocks && n.code === 'trustline_missing');
+      ctx.expect(missing !== undefined, `a refund to the customer is refused with trustline_missing (${blocking(preview)})`);
+      const named = issuedAssetNamed((missing as RefundNotice).context, ctx.ledger.chain);
+      ctx.expect(named === token, `the refusal names the currency and the issuer of ${token} (${JSON.stringify((missing as RefundNotice).context)})`);
+      const after = await received(ctx, order, paid.hash);
+      ctx.expect(after.refunds.length === 0, `nothing is created (${after.refunds.length} refund(s) of the payment)`);
+    });
+  },
+
+  'RF-06': async (ctx) => {
+    await ctx.withOwnCustomer({ trustlines: false }, async (customer) => {
+      const { order, paid } = await settledOrder(ctx, { pay: (page) => customer.pay(page, page.amountDisplayed) });
+      const payment = await received(ctx, order, paid.hash);
+      ctx.expect(payment.sender === customer.address, 'the shop names the case\'s own customer as the sender');
+
+      const set = await customer.requireDestinationTag();
+      ctx.expect(set.result === 'tesSUCCESS', `RequireDest is set on the customer's account (${set.result})`);
+
+      const ask: RefundAsk = { sourceHash: paid.hash, purpose: 'order_refund', everything: true };
+      sharedSender(ctx, await shop(ctx).refundPreview(order, ask), 'requires_tag', 'a refund to the sender without a tag');
+      // The merchant's word that the address is the customer's own wallet: a tag the account requires is not the merchant's to waive.
+      sharedSender(ctx, await shop(ctx).refundPreview(order, { ...ask, ownWalletConfirmed: true }), 'requires_tag', 'the confirmation does not help: the same refund with it');
+    });
+  },
+
   'RF-07': async (ctx) => {
     const { order, paid } = await settledOrder(ctx);
     const payment = await received(ctx, order, paid.hash);
@@ -258,6 +341,22 @@ export const REFUND_RUNNERS: Record<string, CaseRunner> = {
     await create(ctx, order, ask);
     const second = await shop(ctx).createRefund(order, ask);
     refusedWith(ctx, second, 'duplicate_open_refund', 'a second refund to the same destination, tag, asset and amount');
+  },
+
+  'RF-09': (ctx) => wholePaymentBack(ctx, (refund) => {
+    ctx.expect(/[?&]network=XAHAUTESTNET$/.test(refund.paymentUri ?? ''), `the request ends in network=XAHAUTESTNET (${refund.paymentUri ?? 'no request'})`);
+  }),
+
+  'RF-10': async (ctx) => {
+    // What a customer's number at an exchange looks like: the exchange's account is shared, the tag says whose money it is.
+    const sourceTag = String(randomInt(100_000, 1_000_000_000));
+    const { order, paid } = await settledOrder(ctx, { pay: (page) => ctx.pay(page, page.amountDisplayed, page.asset, { sourceTag }) });
+    await received(ctx, order, paid.hash);
+
+    const preview = await shop(ctx).refundPreview(order, { sourceHash: paid.hash, purpose: 'order_refund', everything: true, ownWalletConfirmed: true });
+    const notice = sharedSender(ctx, preview, 'source_tag', 'a refund to the sender with the confirmation');
+    ctx.expect(notice.context.source_tag === sourceTag && preview.sourceTag === sourceTag, `the source tag ${sourceTag} is shown as a question to ask the customer (the notice names ${String(notice.context.source_tag ?? 'none')}, the preview ${preview.sourceTag ?? 'none'})`);
+    ctx.expect(preview.destinationTag === null, `the tag is filled in nowhere: the refund would carry none (${preview.destinationTag ?? 'none'})`);
   },
 
   'RF-13': async (ctx) => {
@@ -356,16 +455,15 @@ export const REFUND_RUNNERS: Record<string, CaseRunner> = {
     const status = await ctx.status(order);
     ctx.expect(status.state === 'refund' && status.refund === 'executed', `the status answers refund (executed), not settled (${status.state}${status.refund ? ` ${status.refund}` : ''})`);
     // What arrived, not what is left after the refund: the part, and the late payment once the shop has stored it.
+    // Both are decimals: the shortfall was checked above, and half of the page's amount is one.
+    const both = sumDecimals([half, shortfall]) as string;
     const paid = amountValue(status.amount_paid);
-    const both = sumDecimals([half, shortfall]);
-    ctx.expect(paid !== null && (sameDecimal(paid, half) || (both !== null && sameDecimal(paid, both))), `the status names what arrived as amount_paid (${paid ?? 'nothing'})`);
+    ctx.expect(paid !== null && (sameDecimal(paid, half) || sameDecimal(paid, both)), `the status names what arrived as amount_paid (${paid ?? 'nothing'})`);
     ctx.expect(status.redirect !== undefined, 'a page that is still open is sent away');
     ctx.expect((await platform(ctx, order)).paid === false, 'the order is not marked paid by itself');
-    await received(ctx, order, late.hash, { refresh: true });
-    // The refresh is a look at the ledger, and a look is what settles an order: it must not settle this one.
-    ctx.expect((await platform(ctx, order)).paid === false, 'the order is still not marked paid once the shop has listed the late payment');
 
-    // The scheduled task reads the receiving account and records the late payment on the refund.
+    // The scheduled task first, before anybody refreshes: it has to read the receiving account itself to find
+    // the late payment. A status request on a closed order reads nothing; a refresh would store the payment for it.
     // The list of received payments is read from the shop's tables; it asks no node.
     const onRefund = async (): Promise<string[]> => {
       const record = (await shop(ctx).receivedPayments(order)).find((p) => p.hash === part.hash)?.refunds.find((r) => r.id === refund.id);
@@ -385,6 +483,13 @@ export const REFUND_RUNNERS: Record<string, CaseRunner> = {
     const again = await onRefund();
     ctx.expect(again.length === 1 && again[0] === late.hash, `a second run of the scheduler records it no second time (${again.length} finding(s))`);
     ctx.expect((await platform(ctx, order)).paid === false, 'the scheduler does not mark the order paid either');
+
+    // The merchant's refresh: a look at the ledger, and a look is what settles an order. It must not settle this one.
+    await received(ctx, order, late.hash, { refresh: true });
+    ctx.expect((await platform(ctx, order)).paid === false, 'the order is still not marked paid once the shop has listed the late payment');
+    const refreshed = await ctx.status(order);
+    ctx.expect(refreshed.state === 'refund' && refreshed.refund === 'executed', `after the refresh the status still answers refund (executed) (${refreshed.state}${refreshed.refund ? ` ${refreshed.refund}` : ''})`);
+    expectArrived(ctx, refreshed, half, both);
   },
 
   'RF-18': async (ctx) => {
