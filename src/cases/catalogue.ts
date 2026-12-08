@@ -3,6 +3,8 @@
  * `docs/manual-tests/refund.md` (RF) in the core, instantiated per plugin. Same IDs, same
  * expectations; this file is the machine-readable form the runner and the MCP server hand out.
  */
+import type { ChainId } from '../chains/chain.js';
+
 /**
  * The states of the payment status (core INVARIANTS.md, "Payment status"), in the core's order. Status
  * schema 1 (core up to 0.13) has the first five; schema 2 (core 0.14) adds `refund`: a refund of the
@@ -47,6 +49,11 @@ export interface CaseSpec {
    */
   targets?: readonly PlatformName[];
   /**
+   * The chains a case exists for; absent means every one. Rare as well: RF-09 is RF-01 on
+   * Xahau. A run on another chain records the case as skipped, not failed.
+   */
+  chains?: readonly ChainId[];
+  /**
    * Driver methods the case reads (PS-13…15: what the checkout offers, what the
    * configuration says). A driver without them records the case as skipped: the
    * platform does not check the receiving account yet.
@@ -79,6 +86,11 @@ const REFUND = ['receivedPayments', 'createRefund', 'refundStatus'] as const;
 /** Whether a case is for this platform. */
 export function appliesTo(spec: CaseSpec, platform: string): boolean {
   return spec.targets === undefined || (spec.targets as readonly string[]).includes(platform);
+}
+
+/** Whether a case is for this chain. */
+export function appliesOn(spec: CaseSpec, chain: string): boolean {
+  return spec.chains === undefined || (spec.chains as readonly string[]).includes(chain);
 }
 
 export const CASES: readonly CaseSpec[] = [
@@ -135,15 +147,15 @@ export const CASES: readonly CaseSpec[] = [
     summary: 'Pay an order in a token from an account of the case\'s own, remove its trust line, preview a refund.',
     expects: ['refused with trustline_missing, naming currency and issuer', 'nothing is created'] },
   { id: 'RF-06', pays: true, needsDriver: ['receivedPayments', 'refundPreview'], needsLedger: ['requireDestinationTag'], title: 'The sender requires a destination tag', asset: 'XRP',
-    summary: 'Pay from an account of the case\'s own, set RequireDest on it, preview a refund to the sender with the confirmation.',
+    summary: 'Pay from an account of the case\'s own, set RequireDest on it, preview a refund to the sender without the confirmation and with it.',
     expects: ['refused with sender_may_be_shared, reason requires_tag', 'the confirmation does not help'] },
   { id: 'RF-07', pays: true, needsMerchant: true, needsDriver: [...REFUND, 'attachRefundHash'], title: 'Another amount is paid', asset: 'XRP',
     summary: 'Create a refund, pay a little less to the same destination, then name that transaction on the refund.',
     expects: ['before: the refund stays open with the finding amount_mismatch', 'after: executed, matched by attached, deviation amount', 'requested and delivered amount both show'] },
-  { id: 'RF-08', pays: true, needsDriver: ['receivedPayments', 'createRefund'], title: 'The same refund twice', asset: 'XRP',
-    summary: 'Create a refund; create a second one to the same destination, tag, asset and amount.',
+  { id: 'RF-08', pays: true, needsDriver: ['receivedPayments', 'createRefund', 'cancelRefund'], title: 'The same refund twice', asset: 'XRP',
+    summary: 'Create a refund; create a second one to the same destination, tag, asset and amount; withdraw the first.',
     expects: ['the second is refused with duplicate_open_refund'] },
-  { id: 'RF-09', pays: true, needsMerchant: true, needsDriver: REFUND, title: 'Xahau', asset: 'XAH',
+  { id: 'RF-09', pays: true, needsMerchant: true, needsDriver: REFUND, chains: ['XAHAU'], title: 'Xahau', asset: 'XAH',
     summary: 'RF-01 on the Xahau testnet in XAH.',
     expects: ['the request ends in network=XAHAUTESTNET', 'executed and booked as RF-01'] },
   { id: 'RF-10', pays: true, needsDriver: ['receivedPayments', 'refundPreview'], title: 'The payment carried a source tag', asset: 'XRP',

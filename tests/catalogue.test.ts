@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { appliesTo, CASE_ID_PATTERN, CASES, findCase, groupOf } from '../src/cases/catalogue.js';
+import { appliesOn, appliesTo, CASE_ID_PATTERN, CASES, findCase, groupOf } from '../src/cases/catalogue.js';
 import { RUNNERS } from '../src/runner/cases.js';
 import { resolveCaseIds } from '../src/runner/run.js';
 
@@ -13,6 +13,14 @@ describe('the catalogue', () => {
     const ps12 = findCase('PS-12')!;
     expect(appliesTo(ps12, 'shopware')).toBe(true);
     for (const other of ['prestashop', 'woocommerce', 'magento']) expect(appliesTo(ps12, other)).toBe(false);
+  });
+
+  it('is chain-neutral except where a case names its chains: RF-09 is RF-01 on Xahau', () => {
+    expect(CASES.filter((c) => c.chains !== undefined).map((c) => [c.id, c.chains])).toEqual([['RF-09', ['XAHAU']]]);
+    const rf09 = findCase('RF-09')!;
+    expect(appliesOn(rf09, 'XAHAU')).toBe(true);
+    for (const other of ['XRPL', 'STELLAR', 'INTERLEDGER']) expect(appliesOn(rf09, other)).toBe(false);
+    for (const chain of ['XRPL', 'STELLAR', 'XAHAU', 'INTERLEDGER']) expect(appliesOn(findCase('RF-01')!, chain)).toBe(true);
   });
 
   it('applies an unscoped case everywhere', () => {

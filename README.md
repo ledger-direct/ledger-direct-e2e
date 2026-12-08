@@ -61,9 +61,9 @@ somebody named (`--receiving-account`) holds no key for it and records those cas
 does a run against a plugin whose driver has no refund methods. What the merchant pays counts against
 the run's budget like every payment.
 
-Thirteen refund cases run, for an order in the chain's own asset: RF-01 to RF-04, RF-07, RF-08,
-RF-13 to RF-18 and RF-22. They need a driver with the refund methods (`receivedPayments`,
-`refundPreview`, `createRefund`, `refundStatus`, `cancelRefund`, `attachRefundHash`, `refundNotice`);
+Seventeen refund cases run: RF-01 to RF-10, RF-13 to RF-18 and RF-22. They need a driver with the
+refund methods (`receivedPayments`, `refundPreview`, `createRefund`, `refundStatus`, `cancelRefund`,
+`attachRefundHash`, `refundNotice`);
 Shopware's has them, over the plugin's admin routes and logged in as a user, since the plugin refuses a
 caller that is no user. The cases read a refund's payment request as a wallet does
 (`src/runner/refund-request.ts`) and refuse to pay one that is not test money: another network than the
@@ -73,20 +73,30 @@ beyond 32 bits, an amount of zero, a native amount finer than a drop, a token am
 sixteen significant digits or out of the ledger's range, an asset other than the one the
 refund's record names. And a refund is paid to the run's own customer account only: a request that
 names another account is not signed, also when the shop's record names the same one. RF-04 needs an issued asset on
-the chain and a receiving account that can hold it; RF-15 runs the shop's scheduler and reads the list
-of received payments, which asks no node, so nothing but the scheduler can have found the payment.
+the chain and a receiving account that can hold it. RF-05 and RF-06 change the customer's account, so
+they pay from an account of their own, made for the case and sent back to the treasury afterwards, never
+from the treasury: RF-05 has the treasury send it exactly the order's token, pays the order with it and
+gives the trust line up (it needs an issued asset), RF-06 pays an order and then sets `RequireDest`.
+RF-10 pays with a `SourceTag`. These three preview a refund and create none. RF-09 is RF-01 on Xahau
+and runs on a Xahau run only (`--chain XAHAU`); a run on another chain records it as skipped. RF-15
+runs the shop's scheduler and reads the list of received payments, which asks no node, so nothing but
+the scheduler can have found the payment.
 RF-17 and RF-22 read the status state `refund` of status schema 2 (core 0.14): `executed` when the
 customer pays again after the refund, a payment the scheduled task then records once on the refund as
-the finding `payment_after_refund`; `open` while the refund awaits its payment, and `partial` again once
-it is cancelled. A plugin on an older core fails both.
+the finding `payment_after_refund` (the task runs before the merchant's refresh, so it has to read the
+receiving account itself); `open` while the refund awaits its payment, and `partial` again once
+it is cancelled. A plugin on an older core fails both. A case leaves no refund open: the core refuses
+a second open refund with the same paying account, destination, tag, asset and amount whatever the
+order, and all cases of a run pay from one receiving account to one customer. RF-08 withdraws the
+refund it opens; for a case that stops half-way, the run withdraws what it left open and notes it in
+the case's evidence.
 
 ```
 ld-e2e run --target shopware --cases refund --report out/refund.json
 ```
 
-The other nine are in the catalogue without a runner and are recorded as skipped: the cases that change
-a customer's account (RF-05, RF-06), a source tag (RF-10), Xahau (RF-09), a named destination (RF-11,
-RF-12, RF-20, RF-21) and a payment through the ledger's exchange (RF-19).
+The other five are in the catalogue without a runner and are recorded as skipped: a named destination
+(RF-11, RF-12, RF-20, RF-21) and a payment through the ledger's exchange (RF-19).
 
 ## Quick start
 
@@ -332,7 +342,8 @@ and the MCP tools alike (`src/chains/spend.ts`, wrapped around every ledger `led
   the CLI, per server start for MCP. Unset, there is no budget. Once set, an asset it does not name
   gets nothing.
 - `LD_E2E_REFUND_RUN_BUDGET`, in the same form, is the budget of an `ld-e2e run` that has refund
-  cases: each of them pays twice, the customer and then the merchant. Unset, such a run is under
+  cases: each of them pays twice, the customer and then the merchant. RF-05 pays its token twice too:
+  the treasury sends it to the case's own account, which pays the order with it. Unset, such a run is under
   `LD_E2E_RUN_BUDGET` like any other. The MCP server does not read it: it has one budget from its
   start, and `run_cases` charges every run to that one, refund cases included.
 

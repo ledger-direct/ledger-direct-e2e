@@ -116,5 +116,6 @@ export function readPreview(raw: unknown): RefundPreviewView {
     amount: preview.amount === null ? null : text(object(preview.amount, 'preview.amount').value, 'preview.amount.value'),
     destination: textOrNull(preview.destination, 'preview.destination'),
     destinationTag: textOrNull(preview.destination_tag, 'preview.destination_tag'),
+    sourceTag: textOrNull(preview.source_tag, 'preview.source_tag'),
   };
 }

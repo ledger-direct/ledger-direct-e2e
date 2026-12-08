@@ -1,4 +1,4 @@
-import { appliesTo, CASES, findCase, groupOf } from '../cases/catalogue.js';
+import { appliesOn, appliesTo, CASES, findCase, groupOf } from '../cases/catalogue.js';
 import type { Ledger, WithdrawnAsset } from '../chains/chain.js';
 import { warn } from '../chains/xrpl/reset.js';
 import { isAccountOf, ledgerFor, treasurySeedVariable } from '../chains/index.js';
@@ -66,6 +66,7 @@ export async function runCases(options: RunOptions): Promise<Report> {
     if (!spec) return null;
     const skip = (reason: string): CaseResult => ({ id, title: spec.title, target: options.driver.name, outcome: 'skip', reason, startedAt: new Date().toISOString(), durationMs: 0, states: [], evidence: [] });
     if (!appliesTo(spec, options.driver.name)) return skip(`not a case for ${options.driver.name} (${spec.targets?.join(', ') ?? ''} only)`);
+    if (!appliesOn(spec, ledger.chain)) return skip(`not a case for ${ledger.chain} (${spec.chains?.join(', ') ?? ''} only)`);
     const issued = ledger.assets().filter((a) => !a.native).length;
     if (checkIssued && spec.needsIssuedAssets !== undefined && issued < spec.needsIssuedAssets) {
       const why = withdrawn.length > 0 ? ` (withdrawn after a testnet reset: ${withdrawn.map((a) => a.code).join(', ')})` : '';
