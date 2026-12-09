@@ -106,6 +106,34 @@ async function ask(ctx: CaseContext, order: PlacedOrder, refundAsk: RefundAsk): 
 }
 
 /**
+ * Withdraws a refund the case is done with, as part of what the case checks: the shop answers
+ * `cancelled`, and the refund reads back as cancelled. Left open, it would refuse every later
+ * case's refund to the same destination, tag, asset and amount (the core's duplicate lock), so a
+ * withdrawal that does not take fails the case; the run's safety net (withdrawLeftOpen) then
+ * tries once more.
+ */
+async function withdraw(ctx: CaseContext, refundId: string): Promise<void> {
+  const answer = await shop(ctx).cancelRefund(refundId);
+  ctx.note(`refund ${refundId} withdrawn by the case (${answer.outcome})`);
+  ctx.expect(answer.outcome === 'cancelled', `the shop answers the withdrawal of refund ${refundId} with cancelled (${answer.outcome})`);
+  const back = await shop(ctx).refundStatus(refundId);
+  ctx.expect(back.refund.status === 'cancelled', `refund ${refundId} reads back as cancelled (${back.refund.status})`);
+}
+
+/**
+ * Withdraws a refund of a case that failed already, without failing it again: the failure the
+ * case had stays the one reported, and what goes wrong here is noted.
+ */
+async function withdrawAfterFailure(ctx: CaseContext, refundId: string): Promise<void> {
+  try {
+    const answer = await shop(ctx).cancelRefund(refundId);
+    ctx.note(`refund ${refundId} withdrawn by the case (${answer.outcome})`);
+  } catch (error) {
+    ctx.note(`could not withdraw refund ${refundId} after the case failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+/**
  * Withdraws, when a case ends, each refund it created that still awaits execution, read from
  * the list of received payments as stored (it asks no node and books nothing). A case that
  * keeps the rules has closed its refunds by then; this is for one that stopped half-way. It
@@ -124,7 +152,9 @@ async function withdrawLeftOpen(ctx: CaseContext): Promise<void> {
       const open = (await driver.receivedPayments(order)).flatMap((p) => p.refunds).filter((r) => created.has(r.id) && r.status === 'awaiting_execution');
       for (const refund of open) {
         const cancelled = await driver.cancelRefund(refund.id);
-        ctx.note(`refund ${refund.id} was still open when the case ended: withdrawn (${cancelled.outcome})`);
+        ctx.note(cancelled.outcome === 'cancelled'
+          ? `refund ${refund.id} was still open when the case ended: withdrawn (cancelled)`
+          : `refund ${refund.id} was still open when the case ended and is not withdrawn (${cancelled.outcome})`);
       }
     } catch (error) {
       ctx.note(`could not withdraw the refunds left open on order ${order.id}: ${error instanceof Error ? error.message : String(error)}`);
@@ -440,11 +470,11 @@ const REFUND_CASES: Record<string, CaseRunner> = {
     try {
       const second = await ask(ctx, order, same);
       refusedWith(ctx, second, 'duplicate_open_refund', 'a second refund to the same destination, tag, asset and amount');
-    } finally {
-      // Left open, the first would refuse every later case's refund of the same amount.
-      const cancelled = await shop(ctx).cancelRefund(first.id);
-      ctx.note(`refund ${first.id} withdrawn by the case (${cancelled.outcome})`);
+    } catch (error) {
+      await withdrawAfterFailure(ctx, first.id);
+      throw error;
     }
+    await withdraw(ctx, first.id);
   },
 
   'RF-09': (ctx) => wholePaymentBack(ctx, (refund) => {
@@ -495,8 +525,7 @@ const REFUND_CASES: Record<string, CaseRunner> = {
     ctx.expect(seen.bookedAt === null && state.refunded === false, `nothing is booked: no booking on the refund, and the order does not show as refunded (${seen.bookingNote ?? 'no note'}, order ${state.name ?? '?'})`);
 
     // Closed once the finding is seen; what arrived without the tag comes back with the address's return to the treasury.
-    const cancelled = await shop(ctx).cancelRefund(refund.id);
-    ctx.note(`refund ${refund.id} withdrawn by the case (${cancelled.outcome})`);
+    await withdraw(ctx, refund.id);
   }),
 
   'RF-13': async (ctx) => {

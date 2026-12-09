@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- RF-08 and RF-12 fail when the shop does not withdraw their refund; a failed case keeps its own reason.
 - RF-11, RF-12, RF-20 and RF-21 run: a refund to an address the customer named, with a tag typed twice
   or with the merchant's confirmation. RF-11, RF-12 and RF-20 name an account of the case's own, which
   goes back to the treasury afterwards. A refund's record is read with its origin, confirmation and creator.

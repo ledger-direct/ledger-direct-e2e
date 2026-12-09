@@ -105,8 +105,8 @@ the case's evidence.
 ld-e2e run --target shopware --cases refund --report out/refund.json
 ```
 
-RF-19, a payment through the ledger's exchange, is in the catalogue without a runner and is recorded as
-skipped.
+RF-19, a payment through the ledger's exchange, is in the catalogue without a runner: `refund` does not
+select it, and a selection that names it (`all`, `RF-19`) records it as skipped.
 
 ## Quick start
 

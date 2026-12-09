@@ -61,6 +61,8 @@ export type Fault =
   | 'stated-as-sender' | 'typed-tag-dropped' | 'no-creator' | 'tag-asks-confirmation' | 'request-without-dt'
   | 'stated-without-confirmation' | 'confirmation-not-recorded' | 'typed-sender-escapes' | 'typed-sender-tag-refused'
   | 'tagless-executes' | 'mismatch-as-amount' | 'books-findings'
+  // Withdrawing a refund (RF-08, RF-12): the shop does not withdraw it, says it did without storing it, or fails.
+  | 'cancel-not-verified' | 'cancel-not-stored' | 'cancel-throws'
   // The ledger, not the shop: an account change that does not take.
   | 'flag-refused' | 'trustline-stays';
 
@@ -689,8 +691,11 @@ export class RefundShop {
         return { refund: shop.view(shop.refunds.get(refundId) as Refund), sync: throttled ? 'throttled' : 'synced' };
       },
       cancelRefund: async (refundId: string) => {
+        if (shop.faults.has('cancel-throws')) throw new Error('the shop answered 500');
         shop.reconcile();
         const refund = shop.refunds.get(refundId) as Refund;
+        if (refund.status === 'awaiting_execution' && shop.faults.has('cancel-not-verified')) return { refund: shop.view(refund), outcome: 'not_verified' };
+        if (refund.status === 'awaiting_execution' && shop.faults.has('cancel-not-stored')) return { refund: { ...shop.view(refund), status: 'cancelled' }, outcome: 'cancelled' };
         if (refund.status === 'awaiting_execution') refund.status = 'cancelled';
         return { refund: shop.view(refund), outcome: refund.status === 'cancelled' ? 'cancelled' : 'executed' };
       },
