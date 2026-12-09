@@ -21,7 +21,7 @@ function payload(overrides: Record<string, unknown> = {}): Record<string, unknow
   return {
     schema_version: 1, id: REFUND_ID, chain: 'XRPL', network: 'testnet', status: 'awaiting_execution', purpose: 'order_refund',
     platform_reference: TRANSACTION, source_hash: SOURCE, serial: 1, paying_account: MERCHANT,
-    destination: { account: CUSTOMER, tag: null, origin: 'sender', attestation: { by: 'admin', at: 1_800_000_000 } },
+    destination: { account: CUSTOMER, tag: null, origin: 'sender', attestation: 'own_wallet' },
     asset: { native: true, currency: 'XRP', issuer: null }, amount: '10', fiat_amount: null, fiat_currency: null,
     reference: REFERENCE, reason: null, created_at: 1_800_000_000, created_by: 'admin', created_ledger: 5000,
     execution: null, closed_at: null, booking: { claimed_until: null, booked_at: null, note: null }, findings: [], version: 1,
@@ -40,13 +40,17 @@ describe('the core\'s refund payload', () => {
   it('is read field by field', () => {
     expect(readRefundRecord(payload())).toEqual({
       id: REFUND_ID, status: 'awaiting_execution', purpose: 'order_refund', amount: '10', asset: { native: true, currency: 'XRP', issuer: null },
-      destination: CUSTOMER, destinationTag: null, reference: REFERENCE, payingAccount: MERCHANT, execution: null, bookedAt: null, bookingNote: null, findings: [],
+      destination: CUSTOMER, destinationTag: null, destinationOrigin: 'sender', attestation: 'own_wallet', createdBy: 'admin',
+      reference: REFERENCE, payingAccount: MERCHANT, execution: null, bookedAt: null, bookingNote: null, findings: [],
     });
     expect(readRefundRecord(executed())).toMatchObject({
       status: 'executed', execution: { hash: EXECUTION, deliveredAmount: '9', matchedBy: 'attached', deviations: ['amount'] },
       bookedAt: 1_800_000_101, bookingNote: 'refunded_partially', findings: [{ code: 'amount_mismatch', hash: EXECUTION }],
     });
-    expect(readRefundRecord(payload({ destination: { account: CUSTOMER, tag: '0', origin: 'stated', attestation: null } })).destinationTag).toBe('0');
+    // An address somebody typed in, with a tag: no confirmation behind it, and who entered it.
+    expect(readRefundRecord(payload({ destination: { account: CUSTOMER, tag: '0', origin: 'stated', attestation: null } }))).toMatchObject({ destinationTag: '0', destinationOrigin: 'stated', attestation: null, createdBy: 'admin' });
+    // A record from before a creator was required names none.
+    expect(readRefundRecord(payload({ created_by: null })).createdBy).toBeNull();
   });
 
   it('is refused, with the field\'s name, when a field is missing or of another type', () => {
@@ -58,7 +62,13 @@ describe('the core\'s refund payload', () => {
       [payload({ amount: 10 }), /refund\.amount is not a text/],
       [payload({ reference: null }), /refund\.reference/],
       [payload({ destination: CUSTOMER }), /refund\.destination is not an object/],
-      [payload({ destination: { account: CUSTOMER, tag: 7 } }), /refund\.destination\.tag/],
+      [payload({ destination: { account: CUSTOMER, tag: 7, origin: 'sender', attestation: null } }), /refund\.destination\.tag/],
+      [payload({ destination: { account: CUSTOMER, tag: null, attestation: 'own_wallet' } }), /refund\.destination\.origin is not a text/],
+      [payload({ destination: { account: CUSTOMER, tag: null, origin: 'typed', attestation: 'own_wallet' } }), /refund\.destination\.origin is not one of sender, stated/],
+      [payload({ destination: { account: CUSTOMER, tag: null, origin: 'sender' } }), /refund\.destination\.attestation is not a text/],
+      [payload({ destination: { account: CUSTOMER, tag: null, origin: 'sender', attestation: { by: 'admin' } } }), /refund\.destination\.attestation is not a text/],
+      [payload({ created_by: undefined }), /refund\.created_by is not a text/],
+      [payload({ created_by: '' }), /refund\.created_by is not a text/],
       [payload({ asset: { native: 'yes', currency: 'XRP', issuer: null } }), /refund\.asset\.native/],
       [payload({ booking: { booked_at: '1800000101', note: null } }), /refund\.booking\.booked_at/],
       [payload({ findings: null }), /refund\.findings is not a list/],

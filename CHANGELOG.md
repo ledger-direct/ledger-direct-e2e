@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- RF-11, RF-12, RF-20 and RF-21 run: a refund to an address the customer named, with a tag typed twice
+  or with the merchant's confirmation. RF-11, RF-12 and RF-20 name an account of the case's own, which
+  goes back to the treasury afterwards. A refund's record is read with its origin, confirmation and creator.
 - RF-05, RF-06, RF-09 and RF-10 run: a customer without the trust line, a sender that requires a tag,
   RF-01 on Xahau, a payment with a source tag. RF-05 and RF-06 pay from an account of the case's own.
 - RF-17 runs the scheduled task before the refresh, and reads the status again after the refresh.

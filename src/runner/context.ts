@@ -128,6 +128,24 @@ export class CaseContext {
     }
   }
 
+  /**
+   * Runs `body` with an address the customer names for a refund (RF-11, RF-12, RF-20): an
+   * account made on the ledger for this case, emptied back to the treasury afterwards, also when
+   * the body fails (returnToTreasury), as the run's receiving account is. It has to exist: the
+   * core asks the ledger about a destination and refuses one that is not there. It is never the
+   * treasury, which sends the customer's payments: an address the customer names is another one.
+   * The case gets the address only; the account's key signs nothing but the return.
+   */
+  async withNamedDestination<T>(body: (address: string) => Promise<T>): Promise<T> {
+    const fresh = await this.ledger.createFresh({ trustlines: false });
+    this.note(`the address the customer names, an account of the case's own: ${fresh.address}`);
+    try {
+      return await body(fresh.address);
+    } finally {
+      await this.returnToTreasury(fresh.seed);
+    }
+  }
+
   /** One payment, noted as evidence; a payment that is not validated fails the case. */
   private async send(seed: string, payment: { to: string; identifier?: string; amount: string; asset: string; sourceTag?: string; partial?: boolean }, what: string): Promise<PaymentResult> {
     const result = await this.ledger.pay({ seed, ...payment });
