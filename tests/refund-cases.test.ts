@@ -518,6 +518,35 @@ describe('no refund left open behind a case', () => {
     expect(shop.openRefunds()).toEqual([]);
   });
 
+  it.each([
+    // The run's second try gets the same answer: not withdrawn, and it says so.
+    ['cancel-not-verified', /the shop answers the withdrawal of refund \w+ with cancelled \(not_verified\)/, /still open when the case ended and is not withdrawn \(not_verified\)/],
+    // The shop says cancelled without storing it, to the run as well; the case's read-back is what catches it.
+    ['cancel-not-stored', /refund \w+ reads back as cancelled \(awaiting_execution\)/, /still open when the case ended: withdrawn \(cancelled\)/],
+  ] as const)('RF-08 and RF-12 fail when their withdrawal does not take (%s), and the run says what it got', async (fault, reason, net) => {
+    for (const id of ['RF-08', 'RF-12']) {
+      const shop = new RefundShop();
+      shop.faults.add(fault);
+      const { result } = await run(id, shop);
+
+      expect(result.outcome, id).toBe('fail');
+      expect(result.reason, id).toMatch(reason);
+      expect(shop.openRefunds(), id).toHaveLength(1);
+      expect(result.evidence.filter((e) => net.test(e.text)), id).toHaveLength(1);
+    }
+  });
+
+  it('RF-08 that failed keeps its own failure when the withdrawal fails too, and notes the withdrawal', async () => {
+    const shop = new RefundShop();
+    shop.faults.add('no-duplicate-lock');
+    shop.faults.add('cancel-throws');
+    const { result } = await run('RF-08', shop);
+
+    expect(result.outcome).toBe('fail');
+    expect(result.reason).toMatch(/is refused with duplicate_open_refund/);
+    expect(result.evidence.filter((e) => /could not withdraw refund \w+ after the case failed: the shop answered 500/.test(e.text))).toHaveLength(1);
+  });
+
   it.each(['RF-01', 'RF-07', 'RF-13'])('%s, stopped right after creating its refund, leaves it withdrawn by the run and says so', async (id) => {
     const shop = new RefundShop();
     shop.faults.add('no-reference');
