@@ -17,6 +17,7 @@ export class RefundPayloadError extends Error {
 }
 
 const STATUSES = ['awaiting_execution', 'executed', 'cancelled'] as const;
+const ORIGINS = ['sender', 'stated'] as const;
 
 function object(value: unknown, field: string): Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new RefundPayloadError(field, 'an object');
@@ -45,6 +46,8 @@ export function readRefundRecord(raw: unknown): RefundRecord {
   const asset = object(refund.asset, 'refund.asset');
   if (typeof asset.native !== 'boolean') throw new RefundPayloadError('refund.asset.native', 'a boolean');
   const destination = object(refund.destination, 'refund.destination');
+  const origin = text(destination.origin, 'refund.destination.origin');
+  if (!(ORIGINS as readonly string[]).includes(origin)) throw new RefundPayloadError('refund.destination.origin', `one of ${ORIGINS.join(', ')}`);
   const booking = object(refund.booking, 'refund.booking');
   if (booking.booked_at !== null && typeof booking.booked_at !== 'number') throw new RefundPayloadError('refund.booking.booked_at', 'a number or null');
 
@@ -69,6 +72,9 @@ export function readRefundRecord(raw: unknown): RefundRecord {
     asset: { native: asset.native, currency: text(asset.currency, 'refund.asset.currency'), issuer: textOrNull(asset.issuer, 'refund.asset.issuer') },
     destination: text(destination.account, 'refund.destination.account'),
     destinationTag: textOrNull(destination.tag, 'refund.destination.tag'),
+    destinationOrigin: origin as RefundRecord['destinationOrigin'],
+    attestation: textOrNull(destination.attestation, 'refund.destination.attestation'),
+    createdBy: textOrNull(refund.created_by, 'refund.created_by'),
     reference: text(refund.reference, 'refund.reference'),
     payingAccount: text(refund.paying_account, 'refund.paying_account'),
     execution,

@@ -11,14 +11,19 @@ import { readPlatformState } from '../src/drivers/platform.js';
 import { SCHEMAS } from '../src/drivers/status.js';
 import { treasurySeedVariable } from '../src/chains/index.js';
 import { isolateEnv } from './env.js';
+import { Wallet } from 'xrpl';
+import type { PaymentRequest } from '../src/chains/chain.js';
 import { type Fault, RefundShop } from './support/refund-shop.js';
 
 isolateEnv(['LEDGERDIRECT_TESTNET_XRPL_TREASURY_SEED', 'LEDGERDIRECT_TESTNET_XAHAU_TREASURY_SEED', 'LD_E2E_SHOPWARE_SHOP_ACCOUNT', 'LEDGERDIRECT_TESTNET_SHOPWARE_SHOP_ADDRESS']);
 
-const AUTOMATED = ['RF-01', 'RF-02', 'RF-03', 'RF-04', 'RF-05', 'RF-06', 'RF-07', 'RF-08', 'RF-09', 'RF-10', 'RF-13', 'RF-14', 'RF-15', 'RF-16', 'RF-17', 'RF-18', 'RF-22'];
+const AUTOMATED = ['RF-01', 'RF-02', 'RF-03', 'RF-04', 'RF-05', 'RF-06', 'RF-07', 'RF-08', 'RF-09', 'RF-10', 'RF-11', 'RF-12', 'RF-13', 'RF-14', 'RF-15', 'RF-16', 'RF-17', 'RF-18', 'RF-20', 'RF-21', 'RF-22'];
 
 /** The cases that pay from an account of their own, and change it. */
 const OWN_CUSTOMER = ['RF-05', 'RF-06'];
+
+/** The cases that refund to an address the customer named: an account of the case's own, never the treasury. */
+const NAMED = ['RF-11', 'RF-12', 'RF-20'];
 
 /** The shop a case is tried against: RF-09 is a case for Xahau, every other one for the XRP Ledger. */
 function shopFor(id: string): RefundShop {
@@ -53,7 +58,7 @@ describe('the refund cases with a runner', () => {
 
   it('leave the cases of the later steps in the catalogue without a runner', () => {
     const without = CASES.filter((c) => c.id.startsWith('RF-') && !(c.id in RUNNERS)).map((c) => c.id);
-    expect(without).toEqual(['RF-11', 'RF-12', 'RF-19', 'RF-20', 'RF-21']);
+    expect(without).toEqual(['RF-19']);
   });
 
   it.each(AUTOMATED)('%s passes against a shop that keeps the rules, and closes every refund it opened itself', async (id) => {
@@ -74,7 +79,7 @@ describe('the refund cases with a runner', () => {
       expect(said, id).not.toContain(shop.merchant.seed);
       expect(said, id).not.toContain(shop.customer.seed);
       // The accounts a case made for itself: there are some to look at, and none of their keys is said.
-      expect(shop.own.size, id).toBe(OWN_CUSTOMER.includes(id) ? 1 : 0);
+      expect(shop.own.size, id).toBe(OWN_CUSTOMER.includes(id) || NAMED.includes(id) ? 1 : 0);
       for (const { wallet } of shop.own.values()) expect(said, id).not.toContain(wallet.seed);
     }
   });
@@ -153,6 +158,58 @@ describe('what the merchant signs', () => {
     expect(result.outcome).toBe('fail');
     expect(result.reason).toMatch(/the refund goes to the sender, without a tag/);
     expect(shop.signedByMerchant).toEqual([]);
+  });
+
+  // The cases that refund to an address typed in: RF-11, RF-12 and RF-20 to an account of their own, RF-21 to the sender's.
+  it.each(['RF-11', 'RF-12', 'RF-20', 'RF-21'])('%s never signs a refund to another account than the one the customer named, although record and request agree', async (id) => {
+    const shop = new RefundShop();
+    shop.faults.add('refund-to-third');
+    const { result } = await run(id, shop);
+
+    expect(result.outcome).toBe('fail');
+    expect(result.reason).toMatch(/the refund goes to (the address the customer named|the sender's address as typed in), recorded as entered by hand \(r\w+, origin stated\)/);
+    expect(shop.signedByMerchant).toEqual([]);
+  });
+
+  it('signs a refund to a named address as the request names it, with its tag, to the account the case made for it (RF-11)', async () => {
+    const shop = new RefundShop();
+    const { result, spent } = await run('RF-11', shop, { budget: 'XRP=1.6' });
+
+    expect(result.outcome).toBe('pass');
+    const [named] = [...shop.own.keys()];
+    expect(named).not.toBe(shop.customer.classicAddress);
+    expect(shop.signedByMerchant).toMatchObject([{ to: named, amount: '0.8', asset: 'XRP' }]);
+    const [signed] = shop.signedByMerchant;
+    const request = result.evidence.find((e) => e.text.startsWith('payment request: '))?.text ?? '';
+    expect(signed.identifier).toMatch(/^\d+$/);
+    expect(request).toContain(`&dt=${signed.identifier}&`);
+    expect(request).toContain(`&invoiceid=${signed.invoiceId}&`);
+    expect(spent).toEqual({ XRP: '1.6' });
+  });
+
+  it('leaves out the tag and nothing else where the case pays without it (RF-12)', async () => {
+    const shop = new RefundShop();
+    const { result } = await run('RF-12', shop);
+
+    expect(result.outcome).toBe('pass');
+    const [named] = [...shop.own.keys()];
+    expect(shop.signedByMerchant).toMatchObject([{ to: named, amount: '0.8', asset: 'XRP' }]);
+    const [signed] = shop.signedByMerchant;
+    expect(signed.identifier).toBeUndefined();
+    const request = result.evidence.find((e) => e.text.startsWith('payment request: '))?.text ?? '';
+    expect(request).toMatch(/&dt=\d+&/);
+    expect(request).toContain(`&invoiceid=${signed.invoiceId}&`);
+    expect(result.evidence.some((e) => /dt \d+ is left out on purpose/.test(e.text))).toBe(true);
+  });
+
+  it('pays the sender\'s own address with the source tag in RF-21, the tag the refusal named', async () => {
+    const shop = new RefundShop();
+    const { result } = await run('RF-21', shop);
+
+    expect(result.outcome).toBe('pass');
+    const asked = /the refusal names the source tag (\d+)/.exec(result.evidence.map((e) => e.text).join('\n'))?.[1];
+    expect(asked).toMatch(/^\d+$/);
+    expect(shop.signedByMerchant).toMatchObject([{ to: shop.customer.classicAddress, identifier: asked, amount: '0.8', asset: 'XRP' }]);
   });
 
   it('signs on Xahau what the request names: XAH, and the request names Xahau\'s test network', async () => {
@@ -280,6 +337,25 @@ describe('a shop that breaks a rule fails the case for it', () => {
     ['hold-without-redirect', 'RF-22', /the status sends a page that is still open away/],
     ['hold-after-cancel', 'RF-22', /the status asks for the rest again and sends nobody away \(refund \+ redirect\)/],
     ['schema-1-refund-state', 'RF-22', /status payload: state is not one of waiting, partial, wrong_asset, settled, expired \(schema 1\)/],
+    ['stated-as-sender', 'RF-11', /the refund goes to the address the customer named, recorded as entered by hand \(r\w+, origin sender\)/],
+    ['typed-tag-dropped', 'RF-11', /the refund carries the tag as typed, \d+ \(none\)/],
+    ['no-creator', 'RF-11', /who entered the address is on the record \(nobody\)/],
+    ['tag-asks-confirmation', 'RF-11', /a refund to the named address with a tag and without the confirmation is created \(refused: confirmation_required\)/],
+    ['request-without-dt', 'RF-11', /the request names the refund's destination and tag/],
+    ['tagless-executes', 'RF-12', /the refund stays awaiting_execution: a payment without its tag executes nothing \(executed\)/],
+    ['mismatch-as-amount', 'RF-12', /the payment is the finding tag_mismatch \(amount_mismatch\)/],
+    ['books-findings', 'RF-12', /nothing is booked: no booking on the refund, and the order does not show as refunded \(refunded_partially, order refunded_partially\)/],
+    ['typed-tag-dropped', 'RF-12', /the refund carries the tag as typed, \d+ \(none\)/],
+    ['stated-without-confirmation', 'RF-20', /a refund to the named address without a tag and without the confirmation is refused with confirmation_required \(it was created\)/],
+    ['confirmation-not-recorded', 'RF-20', /the merchant's confirmation is on the record \(attestation none\)/],
+    ['stated-as-sender', 'RF-20', /recorded as entered by hand \(r\w+, origin sender\)/],
+    ['tag-zero', 'RF-20', /the request names the refund's destination and tag/],
+    ['typed-sender-escapes', 'RF-21', /a refund to the sender's address typed in, without a tag and with the confirmation, is refused with sender_may_be_shared, reason source_tag \(it was created\)/],
+    ['confirmation-overrides-sender', 'RF-21', /is refused with sender_may_be_shared, reason source_tag \(it was created\)/],
+    ['wrong-shared-reason', 'RF-21', /is refused with sender_may_be_shared, reason source_tag \(reason source_unreadable\)/],
+    ['source-tag-hidden', 'RF-21', /the refusal names the source tag \d+ as the question to ask the customer \(none\)/],
+    ['typed-sender-tag-refused', 'RF-21', /the refund to the sender's address with the source tag typed twice is created \(refused: tag_invalid,/],
+    ['no-creator', 'RF-21', /who entered the address is on the record \(nobody\)/],
   ];
 
   it.each(broken)('%s: %s', async (fault, id, says) => {
@@ -401,6 +477,26 @@ describe('no refund left open behind a case', () => {
     expect(shop.openRefunds()).toEqual([]);
   });
 
+  it('lets the cases of a destination the customer named run after RF-08 and after each other, and before a refund to the sender', async () => {
+    const shop = new RefundShop();
+    const ids = ['RF-08', 'RF-11', 'RF-12', 'RF-20', 'RF-21', 'RF-01'];
+    const results = await runMany(ids, shop);
+
+    expect(results.map((r) => [r.id, r.outcome, r.reason])).toEqual(ids.map((id) => [id, 'pass', undefined]));
+    expect(results.flatMap(withdrawnByRunner)).toEqual([]);
+    expect(shop.openRefunds()).toEqual([]);
+  });
+
+  it('RF-12 withdraws its refund once the finding shows', async () => {
+    const shop = new RefundShop();
+    const { result } = await run('RF-12', shop);
+
+    expect(result.outcome).toBe('pass');
+    expect(result.evidence.filter((e) => /withdrawn by the case \(cancelled\)/.test(e.text))).toHaveLength(1);
+    expect(withdrawnByRunner(result)).toEqual([]);
+    expect(shop.openRefunds()).toEqual([]);
+  });
+
   it('RF-08 withdraws the refund it opened itself', async () => {
     const shop = new RefundShop();
     const { result } = await run('RF-08', shop);
@@ -483,6 +579,55 @@ describe('the customer account of a case\'s own', () => {
  * case itself only ever takes the second branch; the first is tried here, against the shop in
  * memory with a refund that is still open.
  */
+/**
+ * RF-11, RF-12 and RF-20 refund to an address the customer named. It is an account of the case's
+ * own, made before the order, never changed and sent back to the treasury afterwards; never the
+ * treasury, which pays the orders. RF-21 names the sender's own address and makes none.
+ */
+describe('the address a customer names', () => {
+  it.each(NAMED)('%s refunds to an account of the case\'s own, changes nothing on it, and sends it back to the treasury', async (id) => {
+    const shop = new RefundShop();
+    const { result } = await run(id, shop);
+
+    expect(result.outcome).toBe('pass');
+    const own = [...shop.own.keys()];
+    expect(own).toHaveLength(1);
+    expect(own).not.toContain(shop.customer.classicAddress);
+    expect(shop.accountChanges).toEqual([]);
+    expect(shop.signedByMerchant.map((signed) => signed.to)).toEqual(own);
+    expect(shop.swept).toEqual(own);
+  });
+
+  it.each(NAMED)('%s sends it back also when the case fails, and leaves no refund open', async (id) => {
+    const shop = new RefundShop();
+    shop.faults.add('no-creator');
+    const { result } = await run(id, shop);
+
+    expect(result.outcome).toBe('fail');
+    expect(shop.swept).toEqual([...shop.own.keys()]);
+    expect(shop.openRefunds()).toEqual([]);
+  });
+
+  it.each(['RF-11', 'RF-12', 'RF-20', 'RF-21'])('%s waits for the shop to look at the ledger: a throttled answer shows the payment not yet', async (id) => {
+    const shop = new RefundShop();
+    shop.throttledStatuses = 2;
+    const { result } = await run(id, shop);
+
+    expect(result.outcome).toBe('pass');
+    expect(shop.throttledStatuses).toBe(0);
+    expect(shop.statusRequests).toBeGreaterThanOrEqual(3);
+  });
+
+  it('RF-21 makes no account: the address it names is the sender\'s own', async () => {
+    const shop = new RefundShop();
+    const { result } = await run('RF-21', shop);
+
+    expect(result.outcome).toBe('pass');
+    expect(shop.own.size).toBe(0);
+    expect(shop.swept).toEqual([]);
+  });
+});
+
 describe('what the status names as amount_paid once a payment after a refund is stored', () => {
   async function paidAgainWhileOpen(shop: RefundShop) {
     const driver = shop.driver();
@@ -627,6 +772,71 @@ describe('the shop in memory', () => {
 
     await driver.cancelRefund!(first.id);
     expect((await driver.createRefund!(two.order, half(two.hash))).refund?.amount).toBe('0.4');
+  });
+
+  /** An order the customer paid in full with a source tag, and an account of a case's own to name as another address. */
+  async function paidWithSourceTag(shop: RefundShop) {
+    const driver = shop.driver();
+    const ledger = shop.ledger();
+    await ledger.createFresh(); // the run's receiving account
+    const named = (await ledger.createFresh()).address;
+    const order = await driver.placeOrder('XRP');
+    const page = await driver.paymentPage(order);
+    const paid = await ledger.pay({ seed: shop.customer.seed!, to: page.destinationAccount, identifier: page.paymentIdentifier, amount: '0.8', asset: 'XRP', sourceTag: '4711' });
+    await driver.status(order);
+    return { driver, ledger, named, order, ask: { sourceHash: paid.hash, purpose: 'order_refund', amount: '0.4' } as RefundAsk };
+  }
+
+  it('reads a destination as the core does: an address typed in, its tag typed twice, the sender\'s rule for its own address typed in', async () => {
+    const shop = new RefundShop();
+    const { driver, named, order, ask } = await paidWithSourceTag(shop);
+    const refused = async (more: Partial<RefundAsk>) => (await driver.createRefund!(order, { ...ask, ...more })).refused?.filter((n) => n.blocks).map((n) => [n.code, n.context.reason]);
+
+    expect(await refused({ destination: named, destinationTag: '7', destinationTagRepeat: '8' })).toContainEqual(['tag_invalid', 'repetition_differs']);
+    expect(await refused({ destination: named, destinationTag: '7', destinationTagRepeat: '' })).toContainEqual(['tag_invalid', 'repetition_differs']);
+    expect(await refused({ destination: named, destinationTag: '7a', destinationTagRepeat: '7a' })).toContainEqual(['tag_invalid', 'not_a_tag']);
+    expect(await refused({ destination: named, destinationTag: '4294967296', destinationTagRepeat: '4294967296' })).toContainEqual(['tag_invalid', 'not_a_tag']);
+    // The sender's address taken from the payment is never combined with a typed tag.
+    expect(await refused({ destinationTag: '4711', destinationTagRepeat: '4711' })).toContainEqual(['tag_invalid', 'tag_without_destination']);
+    // An address the ledger does not know gets nothing below the reserve.
+    expect(await refused({ destination: Wallet.generate().classicAddress, ownWalletConfirmed: true })).toEqual([['destination_not_activated', undefined]]);
+    expect(await refused({ destination: named })).toEqual([['confirmation_required', undefined]]);
+    expect(await refused({ destination: shop.customer.classicAddress, ownWalletConfirmed: true })).toEqual([['sender_may_be_shared', 'source_tag']]);
+
+    // The same tag typed twice, once with a leading zero: no confirmation asked for, and none on the record.
+    const tagged = (await driver.createRefund!(order, { ...ask, destination: named, destinationTag: '07', destinationTagRepeat: '7' })).refund!;
+    expect(tagged).toMatchObject({ destination: named, destinationTag: '7', destinationOrigin: 'stated', attestation: null, createdBy: 'admin' });
+    expect(tagged.paymentUri).toContain(`to=${named}&dt=7&`);
+    // The sender's own address typed in, with the source tag as its tag.
+    const own = (await driver.createRefund!(order, { ...ask, destination: shop.customer.classicAddress, destinationTag: '4711', destinationTagRepeat: '4711' })).refund!;
+    expect(own).toMatchObject({ destination: shop.customer.classicAddress, destinationTag: '4711', destinationOrigin: 'stated', attestation: null });
+    // The address typed in without a tag, with the confirmation: the confirmation on the record, no dt in the request.
+    const shop2 = new RefundShop();
+    const plain = await paidWithSourceTag(shop2);
+    const toNamed = (await plain.driver.createRefund!(plain.order, { ...plain.ask, destination: plain.named, ownWalletConfirmed: true })).refund!;
+    expect(toNamed).toMatchObject({ destinationTag: null, destinationOrigin: 'stated', attestation: 'own_wallet' });
+    expect(toNamed.paymentUri).not.toContain('dt=');
+  });
+
+  it('holds a payment that names a refund against its destination, then its tag, then its amount, as the core\'s matcher does', async () => {
+    const shop = new RefundShop();
+    const { driver, ledger, named, order, ask } = await paidWithSourceTag(shop);
+    const refund = (await driver.createRefund!(order, { ...ask, destination: named, destinationTag: '7', destinationTagRepeat: '7' })).refund!;
+    const pay = (changed: Partial<PaymentRequest>) => ledger.pay({ seed: shop.merchant.seed!, to: named, identifier: '7', amount: '0.4', asset: 'XRP', invoiceId: refund.reference, ...changed });
+
+    const untagged = await pay({ identifier: undefined, amount: '0.3' });
+    const otherTag = await pay({ identifier: '8' });
+    const less = await pay({ amount: '0.3' });
+    const elsewhere = await pay({ to: shop.third });
+    const open = (await driver.refundStatus!(refund.id)).refund;
+    expect(open.status).toBe('awaiting_execution');
+    expect(open.findings).toEqual([
+      { code: 'tag_mismatch', hash: untagged.hash }, { code: 'tag_mismatch', hash: otherTag.hash },
+      { code: 'amount_mismatch', hash: less.hash }, { code: 'destination_mismatch', hash: elsewhere.hash },
+    ]);
+
+    const exact = await pay({});
+    expect((await driver.refundStatus!(refund.id)).refund).toMatchObject({ status: 'executed', execution: { hash: exact.hash, matchedBy: 'reference' } });
   });
 
   it('knows the merchant\'s key and the customer\'s, and pays with no other', async () => {

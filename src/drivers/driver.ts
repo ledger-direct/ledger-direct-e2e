@@ -156,6 +156,12 @@ export interface RefundRecord {
   asset: { native: boolean; currency: string; issuer: string | null };
   destination: string;
   destinationTag: string | null;
+  /** Where the address came from: `sender`, the account the payment came from, or `stated`, an address the customer named and a user entered. */
+  destinationOrigin: 'sender' | 'stated';
+  /** Why a destination without a tag was accepted: `own_wallet`, the merchant's confirmation. Null for one with a tag. */
+  attestation: string | null;
+  /** Who created the refund, as the platform names its users: who entered the destination or vouched for it. */
+  createdBy: string | null;
   /** The refund's reference, 64 hex digits: the `invoiceid` of its request. */
   reference: string;
   /** The account the request asks to pay from: the shop's receiving account of the source payment. */

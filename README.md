@@ -61,7 +61,7 @@ somebody named (`--receiving-account`) holds no key for it and records those cas
 does a run against a plugin whose driver has no refund methods. What the merchant pays counts against
 the run's budget like every payment.
 
-Seventeen refund cases run: RF-01 to RF-10, RF-13 to RF-18 and RF-22. They need a driver with the
+Twenty-one refund cases run: RF-01 to RF-18 and RF-20 to RF-22. They need a driver with the
 refund methods (`receivedPayments`, `refundPreview`, `createRefund`, `refundStatus`, `cancelRefund`,
 `attachRefundHash`, `refundNotice`);
 Shopware's has them, over the plugin's admin routes and logged in as a user, since the plugin refuses a
@@ -71,8 +71,9 @@ chain's testnet, no reference, a parameter the harness does not know. A request 
 as written is refused as well, and nothing is rounded to fit: an address with a wrong checksum, a tag
 beyond 32 bits, an amount of zero, a native amount finer than a drop, a token amount with more than
 sixteen significant digits or out of the ledger's range, an asset other than the one the
-refund's record names. And a refund is paid to the run's own customer account only: a request that
-names another account is not signed, also when the shop's record names the same one. RF-04 needs an issued asset on
+refund's record names. And a refund is paid only to the account the case expects, the run's own
+customer or the address a case made for the customer to name: a request that names another account
+is not signed, also when the shop's record names the same one. RF-04 needs an issued asset on
 the chain and a receiving account that can hold it. RF-05 and RF-06 change the customer's account, so
 they pay from an account of their own, made for the case and sent back to the treasury afterwards, never
 from the treasury: RF-05 has the treasury send it exactly the order's token, pays the order with it and
@@ -81,6 +82,15 @@ RF-10 pays with a `SourceTag`. These three preview a refund and create none. RF-
 and runs on a Xahau run only (`--chain XAHAU`); a run on another chain records it as skipped. RF-15
 runs the shop's scheduler and reads the list of received payments, which asks no node, so nothing but
 the scheduler can have found the payment.
+RF-11, RF-12 and RF-20 refund to an address the customer named: an account the case makes before the
+order and sends back to the treasury afterwards, as the run does with its receiving account. The core
+refuses an address that is not on the ledger, and the treasury sends the orders' payments, so it is
+never the other address. RF-11 types a tag twice and pays the request with it; RF-12 pays the same
+request without its `dt`, waits for the finding `tag_mismatch` and withdraws the refund (what arrived
+comes back with the account); RF-20 is refused without the merchant's confirmation and created with
+it. RF-21 pays with a `SourceTag` and types the sender's own address in: without a tag it is refused
+as in RF-10, with the source tag typed twice it is created and paid. Each of them reads from the
+refund's record that the address was entered by hand (origin `stated`) and who entered it.
 RF-17 and RF-22 read the status state `refund` of status schema 2 (core 0.14): `executed` when the
 customer pays again after the refund, a payment the scheduled task then records once on the refund as
 the finding `payment_after_refund` (the task runs before the merchant's refresh, so it has to read the
@@ -95,8 +105,8 @@ the case's evidence.
 ld-e2e run --target shopware --cases refund --report out/refund.json
 ```
 
-The other five are in the catalogue without a runner and are recorded as skipped: a named destination
-(RF-11, RF-12, RF-20, RF-21) and a payment through the ledger's exchange (RF-19).
+RF-19, a payment through the ledger's exchange, is in the catalogue without a runner and is recorded as
+skipped.
 
 ## Quick start
 

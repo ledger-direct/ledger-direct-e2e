@@ -14,7 +14,8 @@ import { issuedAssetNamed, parseRefundRequest, refundAsset } from './refund-requ
  * the harness plays the merchant and signs it from the shop's receiving account. What it
  * signs is what the request says (refund-request.ts): the cases compute no amount of a
  * refund, they read it. The numbers a case does make up are the ones a person would: "half
- * of it", "half a coin too much", and a customer's number at an exchange (RF-10's source tag).
+ * of it", "half a coin too much", and a customer's number at an exchange (RF-10's source tag,
+ * the tag a customer names with an address).
  *
  * Reading a refund's status makes the shop look at the ledger and book what it finds, so a
  * case that is about what the shop does by itself (RF-15) reads the list of received
@@ -22,6 +23,12 @@ import { issuedAssetNamed, parseRefundRequest, refundAsset } from './refund-requ
  *
  * A case that changes the customer's account (RF-05: a trust line, RF-06: a flag) pays from
  * an account of its own (CaseContext.withOwnCustomer), never from the treasury.
+ *
+ * A refund to an address the customer named (RF-11, RF-12, RF-20) goes to an account of the
+ * case's own (CaseContext.withNamedDestination): the core refuses an address that is not on
+ * the ledger, and the treasury is the sender, not another address. Each case names an address
+ * of its own, so no two of them meet on the core's lock below. RF-21 names the sender's own
+ * address, the treasury, with a tag of its own.
  *
  * A case leaves no refund open behind it. The core refuses a second open refund with the same
  * paying account, destination, tag, asset and amount, whatever the order (LD-0053), and the
@@ -44,6 +51,14 @@ const SMALLEST_NATIVE = '0.000001';
 
 /** What a customer pays too much in RF-03, and so what goes back as surplus. */
 const SURPLUS = '0.5';
+
+/**
+ * What a customer's number at an exchange looks like: the exchange's account is shared, the
+ * tag says whose money it is. A fresh one per case, so no two cases name the same.
+ */
+function customerNumber(): string {
+  return String(randomInt(100_000, 1_000_000_000));
+}
 
 type RefundMethods = 'receivedPayments' | 'refundPreview' | 'createRefund' | 'refundStatus' | 'cancelRefund' | 'attachRefundHash' | 'refundNotice';
 type RefundDriver = Driver & Required<Pick<Driver, RefundMethods>>;
@@ -132,10 +147,10 @@ function describeRefusal(answer: RefundAnswer): string {
   return (answer.refused ?? []).filter((n) => n.blocks).map((n) => n.code).join(', ') || 'no reason given';
 }
 
-/** Creates the refund, which the case expects to be accepted, and notes it. */
-async function create(ctx: CaseContext, order: PlacedOrder, refundAsk: RefundAsk): Promise<RefundView> {
+/** Creates the refund, which the case expects to be accepted, and notes it. `what` names it in the failure. */
+async function create(ctx: CaseContext, order: PlacedOrder, refundAsk: RefundAsk, what = 'the refund'): Promise<RefundView> {
   const answer = await ask(ctx, order, refundAsk);
-  if (!answer.refund) throw new Error(`expectation failed: the refund is created (refused: ${describeRefusal(answer)})`);
+  if (!answer.refund) throw new Error(`expectation failed: ${what} is created (refused: ${describeRefusal(answer)})`);
   const refund = answer.refund;
   ctx.note(`refund ${refund.id}: ${refund.amount} ${refund.asset.currency} to ${refund.destination}${refund.destinationTag === null ? ', no tag' : `, tag ${refund.destinationTag}`}, ${refund.purpose}`);
   ctx.expect(refund.status === 'awaiting_execution' && refund.execution === null && refund.bookedAt === null, 'a created refund awaits execution: nothing is executed or booked before the ledger shows its payment');
@@ -176,9 +191,12 @@ async function untilRefund(ctx: CaseContext, refundId: string, until: (refund: R
   throw new Error(`timed out waiting for ${label}; the refund is ${last.refund.status}, last look ${last.sync}, findings: ${last.refund.findings.map((f) => f.code).join(', ') || 'none'}`);
 }
 
-/** Pays the refund's request as the merchant, to the customer of the run (requestOf), and waits until the shop has found the payment. */
-async function payAndWait(ctx: CaseContext, refund: RefundView): Promise<{ executed: RefundView; tx: PaymentResult }> {
-  const tx = await ctx.payAsMerchant(requestOf(ctx, refund));
+/**
+ * Pays the refund's request as the merchant, to the account the case expects (requestOf: the
+ * customer of the run unless the case names another), and waits until the shop has found the payment.
+ */
+async function payAndWait(ctx: CaseContext, refund: RefundView, payTo?: string): Promise<{ executed: RefundView; tx: PaymentResult }> {
+  const tx = await ctx.payAsMerchant(requestOf(ctx, refund, payTo));
   const executed = await untilRefund(ctx, refund.id, (r) => r.status === 'executed', 'the refund to be executed');
   ctx.expect(executed.execution?.hash === tx.hash, 'the refund is executed by the merchant\'s payment');
   return { executed, tx };
@@ -210,9 +228,30 @@ function blocking(preview: RefundPreviewView): string {
  * notice `sender_may_be_shared` with its reason.
  */
 function sharedSender(ctx: CaseContext, preview: RefundPreviewView, reason: string, what: string): RefundNotice {
-  const notice = preview.notices.find((n) => n.blocks && n.code === 'sender_may_be_shared');
-  ctx.expect(notice?.context.reason === reason, `${what} is refused with sender_may_be_shared, reason ${reason} (${notice ? `reason ${String(notice.context.reason)}` : blocking(preview)})`);
+  return sharedSenderAmong(ctx, preview.notices, reason, what, blocking(preview));
+}
+
+/** The same rule where the refund was asked for, not previewed (RF-21): refused, nothing created. */
+function refusedAsSharedSender(ctx: CaseContext, answer: RefundAnswer, reason: string, what: string): RefundNotice {
+  return sharedSenderAmong(ctx, answer.refused ?? [], reason, what, answer.refund ? 'it was created' : describeRefusal(answer));
+}
+
+/** `otherwise` says what the shop answered instead of the notice. */
+function sharedSenderAmong(ctx: CaseContext, notices: RefundNotice[], reason: string, what: string, otherwise: string): RefundNotice {
+  const notice = notices.find((n) => n.blocks && n.code === 'sender_may_be_shared');
+  ctx.expect(notice?.context.reason === reason, `${what} is refused with sender_may_be_shared, reason ${reason} (${notice ? `reason ${String(notice.context.reason)}` : otherwise})`);
   return notice as RefundNotice;
+}
+
+/**
+ * A refund to an address the customer named (step 1b), as its record has it: that address with
+ * the origin `stated`, the tag as it was typed or none, and the user who entered it (core
+ * INVARIANTS.md, "Refund", the destination and its tag; LD-0050). `whose` names the address.
+ */
+function expectStated(ctx: CaseContext, refund: RefundView, address: string, tag: string | null, whose: string): void {
+  ctx.expect(refund.destination === address && refund.destinationOrigin === 'stated', `the refund goes to ${whose}, recorded as entered by hand (${refund.destination}, origin ${refund.destinationOrigin})`);
+  ctx.expect(refund.destinationTag === tag, tag === null ? `the refund carries no tag (${refund.destinationTag})` : `the refund carries the tag as typed, ${tag} (${refund.destinationTag ?? 'none'})`);
+  ctx.expect(refund.createdBy !== null, `who entered the address is on the record (${refund.createdBy ?? 'nobody'})`);
 }
 
 /**
@@ -413,8 +452,7 @@ const REFUND_CASES: Record<string, CaseRunner> = {
   }),
 
   'RF-10': async (ctx) => {
-    // What a customer's number at an exchange looks like: the exchange's account is shared, the tag says whose money it is.
-    const sourceTag = String(randomInt(100_000, 1_000_000_000));
+    const sourceTag = customerNumber();
     const { order, paid } = await settledOrder(ctx, { pay: (page) => ctx.pay(page, page.amountDisplayed, page.asset, { sourceTag }) });
     await received(ctx, order, paid.hash);
 
@@ -423,6 +461,43 @@ const REFUND_CASES: Record<string, CaseRunner> = {
     ctx.expect(notice.context.source_tag === sourceTag && preview.sourceTag === sourceTag, `the source tag ${sourceTag} is shown as a question to ask the customer (the notice names ${String(notice.context.source_tag ?? 'none')}, the preview ${preview.sourceTag ?? 'none'})`);
     ctx.expect(preview.destinationTag === null, `the tag is filled in nowhere: the refund would carry none (${preview.destinationTag ?? 'none'})`);
   },
+
+  // The address is made before the order, as in RF-05: the faucet takes time a quote does not have.
+  'RF-11': (ctx) => ctx.withNamedDestination(async (named) => {
+    const { order, paid } = await settledOrder(ctx);
+    await received(ctx, order, paid.hash);
+    const tag = customerNumber();
+
+    // Typed twice, as the customer gave it, and without the merchant's confirmation: a tag needs none.
+    const refund = await create(ctx, order, { sourceHash: paid.hash, purpose: 'order_refund', everything: true, destination: named, destinationTag: tag, destinationTagRepeat: tag }, 'a refund to the named address with a tag and without the confirmation');
+    ctx.note('no confirmation was asked for: the refund was created without it');
+    expectStated(ctx, refund, named, tag, 'the address the customer named');
+    // The request carries the tag as dt (requestOf holds it to the record), and the merchant's payment carries it.
+    await payAndWait(ctx, refund, named);
+  }),
+
+  'RF-12': (ctx) => ctx.withNamedDestination(async (named) => {
+    const { order, paid } = await settledOrder(ctx);
+    await received(ctx, order, paid.hash);
+    const tag = customerNumber();
+    const refund = await create(ctx, order, { sourceHash: paid.hash, purpose: 'order_refund', everything: true, destination: named, destinationTag: tag, destinationTagRepeat: tag });
+    expectStated(ctx, refund, named, tag, 'the address the customer named');
+
+    // The merchant leaves the tag out in the wallet: the request as the shop handed it out, but for its dt.
+    const { identifier: left, ...withoutTag } = requestOf(ctx, refund, named);
+    ctx.note(`the request is paid as read but for its tag: dt ${left ?? 'none'} is left out on purpose`);
+    const tx = await ctx.payAsMerchant(withoutTag);
+
+    const seen = await untilRefund(ctx, refund.id, (r) => r.status !== 'awaiting_execution' || r.findings.some((f) => f.hash === tx.hash), 'the shop to see the payment without the tag');
+    ctx.expect(seen.status === 'awaiting_execution' && seen.execution === null, `the refund stays awaiting_execution: a payment without its tag executes nothing (${seen.status})`);
+    ctx.expect(seen.findings.some((f) => f.code === 'tag_mismatch' && f.hash === tx.hash), `the payment is the finding tag_mismatch (${seen.findings.filter((f) => f.hash === tx.hash).map((f) => f.code).join(', ')})`);
+    const state = await platform(ctx, order);
+    ctx.expect(seen.bookedAt === null && state.refunded === false, `nothing is booked: no booking on the refund, and the order does not show as refunded (${seen.bookingNote ?? 'no note'}, order ${state.name ?? '?'})`);
+
+    // Closed once the finding is seen; what arrived without the tag comes back with the address's return to the treasury.
+    const cancelled = await shop(ctx).cancelRefund(refund.id);
+    ctx.note(`refund ${refund.id} withdrawn by the case (${cancelled.outcome})`);
+  }),
 
   'RF-13': async (ctx) => {
     const { order, paid } = await settledOrder(ctx);
@@ -567,6 +642,37 @@ const REFUND_CASES: Record<string, CaseRunner> = {
     const refund = await create(ctx, order, { sourceHash: paid.hash, purpose: 'order_refund', everything: true, ownWalletConfirmed: true });
     const { executed } = await payAndWait(ctx, refund);
     await expectBookedOnce(ctx, executed);
+  },
+
+  'RF-20': (ctx) => ctx.withNamedDestination(async (named) => {
+    const { order, paid } = await settledOrder(ctx);
+    await received(ctx, order, paid.hash);
+    const toNamed: RefundAsk = { sourceHash: paid.hash, purpose: 'order_refund', everything: true, destination: named };
+
+    refusedWith(ctx, await ask(ctx, order, toNamed), 'confirmation_required', 'a refund to the named address without a tag and without the confirmation');
+    // The merchant's word that the customer called the address their own wallet.
+    const refund = await create(ctx, order, { ...toNamed, ownWalletConfirmed: true });
+    expectStated(ctx, refund, named, null, 'the address the customer named');
+    ctx.expect(refund.attestation === 'own_wallet', `the merchant's confirmation is on the record (attestation ${refund.attestation ?? 'none'})`);
+    // No tag on the record, and requestOf holds the request to it: no dt, not dt=0.
+    await payAndWait(ctx, refund, named);
+  }),
+
+  'RF-21': async (ctx) => {
+    const sourceTag = customerNumber();
+    const { order, paid } = await settledOrder(ctx, { pay: (page) => ctx.pay(page, page.amountDisplayed, page.asset, { sourceTag }) });
+    await received(ctx, order, paid.hash);
+    // The customer gives the address they paid from, and the merchant types it in.
+    const typedIn: RefundAsk = { sourceHash: paid.hash, purpose: 'order_refund', everything: true, destination: ctx.customerAccount };
+
+    const first = await ask(ctx, order, { ...typedIn, ownWalletConfirmed: true });
+    const notice = refusedAsSharedSender(ctx, first, 'source_tag', 'a refund to the sender\'s address typed in, without a tag and with the confirmation,');
+    ctx.expect(notice.context.source_tag === sourceTag, `the refusal names the source tag ${sourceTag} as the question to ask the customer (${String(notice.context.source_tag ?? 'none')})`);
+
+    // The customer confirms the number the refusal named, and the merchant types it twice.
+    const refund = await create(ctx, order, { ...typedIn, destinationTag: sourceTag, destinationTagRepeat: sourceTag }, 'the refund to the sender\'s address with the source tag typed twice');
+    expectStated(ctx, refund, ctx.customerAccount, sourceTag, 'the sender\'s address as typed in');
+    await payAndWait(ctx, refund);
   },
 
   'RF-22': async (ctx) => {

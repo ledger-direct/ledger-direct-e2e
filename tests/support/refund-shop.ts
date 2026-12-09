@@ -27,10 +27,16 @@ import type { Driver, PaymentPageView, PlacedOrder, ReceivedPaymentView, RefundA
  *
  * The ledger knows, besides the two keys, the accounts a case makes for itself (createFresh after
  * the run's receiving account): their trust lines, their balances in tokens and `RequireDest`.
- * The shop asks it about the sender, as the core's preview does: a sender that requires a tag or
- * a payment with a source tag is not paid back without one, and a token goes back only to an
- * account with the trust line. On Xahau (`new RefundShop('XAHAU')`) the native asset is XAH and a
- * refund's request names the network XAHAUTESTNET.
+ * The shop asks it about the destination, as the core's preview does: a sender that requires a tag
+ * or a payment with a source tag is not paid back without one, an account the ledger does not know
+ * gets no refund below the reserve, and a token goes back only to an account with the trust line.
+ *
+ * A destination is the sender or an address somebody typed in (`stated`), with a tag typed twice
+ * or none (core INVARIANTS.md, "Refund", the destination and its tag): no tag needs the merchant's
+ * confirmation, a typed sender's address meets the sender's rule, and a tag goes only with an
+ * address typed in. Of a payment that carries a refund's reference the tag is held against the
+ * refund before the amount, as the core's matcher does. On Xahau (`new RefundShop('XAHAU')`) the
+ * native asset is XAH and a refund's request names the network XAHAUTESTNET.
  */
 export type Fault =
   | 'no-booking' | 'books-again' | 'tag-zero' | 'mainnet-request' | 'no-reference' | 'no-hold' | 'paid-after-refund'
@@ -51,6 +57,10 @@ export type Fault =
   | 'require-dest-not-checked' | 'confirmation-overrides-sender' | 'wrong-shared-reason' | 'source-tag-not-checked' | 'source-tag-hidden' | 'source-tag-filled-in'
   // Xahau (RF-09).
   | 'xahau-request-on-xrpl'
+  // A destination somebody typed in (RF-11, RF-12, RF-20, RF-21).
+  | 'stated-as-sender' | 'typed-tag-dropped' | 'no-creator' | 'tag-asks-confirmation' | 'request-without-dt'
+  | 'stated-without-confirmation' | 'confirmation-not-recorded' | 'typed-sender-escapes' | 'typed-sender-tag-refused'
+  | 'tagless-executes' | 'mismatch-as-amount' | 'books-findings'
   // The ledger, not the shop: an account change that does not take.
   | 'flag-refused' | 'trustline-stays';
 
@@ -65,7 +75,20 @@ interface Refund extends RefundRecord { orderId: string; sourceHash: string; ass
 /** An account a case made for itself: its trust lines with their balances, and `RequireDest`. */
 interface OwnAccount { wallet: Wallet; requireDest: boolean; lines: Map<string, bigint> }
 
+/** Where a refund goes, as the core reads the request: the account, the tag (null for none) and how the account came to be named. */
+interface Destination { account: string; tag: string | null; origin: 'sender' | 'stated' }
+
 const OPEN = ['open', 'paid_partially'];
+/** The ledger's base reserve: a payment of less does not open an account. */
+const RESERVE = '1';
+/** Who the shop names as the creator of a refund: the user the driver logs in with. */
+const USER = 'admin';
+
+/** A tag as typed: digits only, within 32 bits, without its leading zeros. Null for anything else (core `RefundService::parseTag()`). */
+function parseTag(typed: string): string | null {
+  if (!/^\d+$/.test(typed) || typed.replace(/^0+/, '').length > 10 || BigInt(typed) > 4294967295n) return null;
+  return BigInt(typed).toString();
+}
 const units = (amount: string): bigint => {
   const u = decimalUnits(amount);
   if (u === null) throw new Error(`fake shop: "${amount}" is no decimal`);
@@ -91,6 +114,8 @@ export class RefundShop {
   readonly signedByMerchant: PaymentRequest[] = [];
   /** How often a refund's status was asked for. */
   statusRequests = 0;
+  /** So many of the next status requests answer what was stored before, without a look at the ledger: the shop read the account a moment ago. */
+  throttledStatuses = 0;
   /** So many of the next refreshes answer what was stored before: the shop read the account a moment ago. */
   throttledRefreshes = 0;
   /** How often the list of received payments was asked for with a refresh. */
@@ -320,9 +345,34 @@ export class RefundShop {
     return limits;
   }
 
-  private assess(order: Order, ask: RefundAsk): { notices: RefundNotice[]; amount: string | null; payment?: Incoming } {
+  /**
+   * Where the refund would go, as the core reads the request (`RefundService::destination()`): the
+   * sender, or the address typed in with its tag typed twice. The sender's address taken from the
+   * payment is never combined with a typed tag; typed in, it may be.
+   */
+  private destination(ask: RefundAsk, payment: Incoming, block: (code: string, context?: Record<string, unknown>) => void): Destination {
+    const stated = (ask.destination ?? '').trim();
+    const typed = (ask.destinationTag ?? '').trim();
+    const repeat = (ask.destinationTagRepeat ?? '').trim();
+    if (stated === '') {
+      if (typed !== '' || repeat !== '') block('tag_invalid', { reason: 'tag_without_destination' });
+      return { account: payment.sender, tag: null, origin: 'sender' };
+    }
+    let tag: string | null = null;
+    if (typed !== '' || repeat !== '') {
+      const first = parseTag(typed);
+      if (first === null) block('tag_invalid', { reason: 'not_a_tag' });
+      else if (first !== parseTag(repeat)) block('tag_invalid', { reason: 'repetition_differs' });
+      // A shop that takes the rule for the sender's own address for one typed in as well.
+      else if (stated === payment.sender && this.faults.has('typed-sender-tag-refused')) block('tag_invalid', { reason: 'tag_without_destination' });
+      else tag = first;
+    }
+    return { account: stated, tag, origin: 'stated' };
+  }
+
+  private assess(order: Order, ask: RefundAsk): { notices: RefundNotice[]; amount: string | null; payment?: Incoming; destination?: Destination } {
     const notices: RefundNotice[] = [];
-    const block = (code: string): void => void notices.push({ code, blocks: true, context: {} });
+    const block = (code: string, context: Record<string, unknown> = {}): void => void notices.push({ code, blocks: true, context });
     const payment = order.payments.find((p) => p.hash === ask.sourceHash);
     if (!payment) {
       block('source_not_found');
@@ -336,28 +386,50 @@ export class RefundShop {
     const amount = ask.everything ? (limit ?? '0') : (ask.amount ?? '');
     if (decimalUnits(amount) === null || units(amount) === 0n) block('amount_invalid');
     else if (!this.faults.has('no-cap') && units(amount) > units(limit ?? '0')) block(ask.purpose === 'surplus_return' ? 'amount_exceeds_surplus' : 'amount_exceeds_refundable');
-    // The sender's account and its payment, as the ledger has them now (core INVARIANTS.md, "Refund", the destination table).
-    const sender = this.own.get(payment.sender);
+    const destination = this.destination(ask, payment, block);
+    // The destination's account and the payment, as the ledger has them now (core INVARIANTS.md, "Refund", the destination table).
+    const account = this.own.get(destination.account);
+    const known = account !== undefined || [this.customer.classicAddress, this.merchant.classicAddress].includes(destination.account);
+    if (!known) {
+      // An account nobody opened: only a payment of the native asset from the reserve up opens it.
+      const opens = payment.asset === this.nativeAsset && decimalUnits(amount) !== null && units(amount) >= units(RESERVE);
+      notices.push({ code: 'destination_not_activated', blocks: !opens, context: { reserve: RESERVE } });
+    }
     const token = payment.asset !== this.nativeAsset ? TESTNET_ISSUED[payment.asset as keyof typeof TESTNET_ISSUED] : undefined;
-    if (token && sender && !sender.lines.has(payment.asset) && !this.faults.has('trustline-not-checked')) {
+    if (token && account && !account.lines.has(payment.asset) && !this.faults.has('trustline-not-checked')) {
       notices.push({ code: 'trustline_missing', blocks: true, context: this.faults.has('trustline-without-asset') ? {} : { currency: token.currency, issuer: token.issuer } });
     }
     const confirmed = ask.ownWalletConfirmed === true;
-    const requiresTag = sender?.requireDest === true && !this.faults.has('require-dest-not-checked');
-    const sourceTag = this.faults.has('source-tag-not-checked') ? undefined : payment.sourceTag;
-    const reason = confirmed && this.faults.has('confirmation-overrides-sender') ? undefined : requiresTag ? 'requires_tag' : sourceTag !== undefined ? 'source_tag' : undefined;
-    if (reason !== undefined) {
-      const shown = payment.sourceTag === undefined || this.faults.has('source-tag-hidden') ? {} : { source_tag: payment.sourceTag };
-      notices.push({ code: 'sender_may_be_shared', blocks: true, context: { sender: payment.sender, reason: this.faults.has('wrong-shared-reason') ? 'source_unreadable' : reason, ...shown } });
-    } else if (!confirmed) block('confirmation_required');
+    const requiresTag = account?.requireDest === true && !this.faults.has('require-dest-not-checked');
+    if (destination.tag === null) {
+      // The rule for the sender holds whether its address was taken from the payment or typed in.
+      const sender = destination.account === payment.sender && !(destination.origin === 'stated' && this.faults.has('typed-sender-escapes'));
+      const sourceTag = this.faults.has('source-tag-not-checked') ? undefined : payment.sourceTag;
+      const reason = !sender ? undefined : requiresTag ? 'requires_tag' : sourceTag !== undefined ? 'source_tag' : undefined;
+      if (confirmed && this.faults.has('confirmation-overrides-sender')) {
+        // A shop that takes the merchant's word over every rule.
+      } else if (reason !== undefined) {
+        const shown = payment.sourceTag === undefined || this.faults.has('source-tag-hidden') ? {} : { source_tag: payment.sourceTag };
+        notices.push({ code: 'sender_may_be_shared', blocks: true, context: { sender: payment.sender, reason: this.faults.has('wrong-shared-reason') ? 'source_unreadable' : reason, ...shown } });
+      } else if (requiresTag) {
+        block('tag_required', { destination: destination.account });
+      } else if (!confirmed && !(destination.origin === 'stated' && this.faults.has('stated-without-confirmation'))) {
+        block('confirmation_required', { destination: destination.account });
+      }
+    } else if (!confirmed && this.faults.has('tag-asks-confirmation')) {
+      block('confirmation_required', { destination: destination.account });
+    } else if (!requiresTag) {
+      // The ledger will not refuse a wrong tag here: advice, not a refusal.
+      notices.push({ code: 'check_tag_in_wallet', blocks: false, context: { destination: destination.account } });
+    }
     // The core's lock (Refund::openKey): one open refund per paying account, destination, tag, asset and
     // amount, across every order of the shop: the order is not part of the key.
     const open = amount !== null && decimalUnits(amount) !== null ? [...this.refunds.values()].find((r) => r.status === 'awaiting_execution' && r.payingAccount === this.merchant.classicAddress
-      && r.destination === payment.sender && r.destinationTag === null && r.assetCode === payment.asset && units(r.amount) === units(amount)) : undefined;
+      && r.destination === destination.account && r.destinationTag === destination.tag && r.assetCode === payment.asset && units(r.amount) === units(amount)) : undefined;
     if (open && !this.faults.has('no-duplicate-lock')) notices.push({ code: 'duplicate_open_refund', blocks: true, context: { refund: open.id } });
-    const before = this.outgoing.find((o) => !o.used && o.to === payment.sender);
+    const before = this.outgoing.find((o) => !o.used && o.to === destination.account);
     if (before && !this.faults.has('no-paid-before')) notices.push({ code: 'paid_before', blocks: false, context: { hash: before.hash, amount: before.amount } });
-    return { notices, amount, payment };
+    return { notices, amount, payment, destination };
   }
 
   private view(refund: Refund): RefundView {
@@ -365,7 +437,9 @@ export class RefundShop {
     let paymentUri: string | null = null;
     if (refund.status === 'awaiting_execution') {
       const token = this.faults.has('request-in-token') ? [`currency=${TESTNET_ISSUED.RLUSD.currency}`, `issuer=${TESTNET_ISSUED.RLUSD.issuer}`] : [];
-      const query = [`to=${refund.destination}`, ...(this.faults.has('tag-zero') ? ['dt=0'] : []), `amount=${refund.amount}`, ...token, ...(this.faults.has('no-reference') ? [] : [`invoiceid=${refund.reference}`]), `network=${this.network()}`];
+      // `dt` only for a refund with a tag; a shop that leaves it out, or writes tag 0 for none.
+      const dt = refund.destinationTag !== null ? (this.faults.has('request-without-dt') ? [] : [`dt=${refund.destinationTag}`]) : this.faults.has('tag-zero') ? ['dt=0'] : [];
+      const query = [`to=${refund.destination}`, ...dt, `amount=${refund.amount}`, ...token, ...(this.faults.has('no-reference') ? [] : [`invoiceid=${refund.reference}`]), `network=${this.network()}`];
       paymentUri = `https://xrplf.org//send?${query.join('&')}`;
     }
     return { ...structuredClone(record), paymentUri };
@@ -377,16 +451,21 @@ export class RefundShop {
     return this.chain === 'XAHAU' && !this.faults.has('xahau-request-on-xrpl') ? 'XAHAUTESTNET' : 'TESTNET';
   }
 
-  /** Stores a refund of the payment, awaiting execution. */
   /** The refunds that still await execution, of every order: what the core's lock holds against a new one. */
   openRefunds(): string[] {
     return [...this.refunds.values()].filter((r) => r.status === 'awaiting_execution').map((r) => r.id);
   }
 
-  private store(order: Order, purpose: RefundAsk['purpose'], payment: Incoming, amount: string, destination: string): Refund {
+  /** Stores a refund of the payment, awaiting execution; `confirmed` is the merchant's word that a destination without a tag is the customer's own wallet. */
+  private store(order: Order, purpose: RefundAsk['purpose'], payment: Incoming, amount: string, destination: Destination, confirmed: boolean): Refund {
     const refund: Refund = {
       id: this.hex(32).toLowerCase(), status: 'awaiting_execution', purpose, amount, asset: { native: payment.asset === this.nativeAsset, currency: payment.asset, issuer: null },
-      destination, destinationTag: null, reference: this.hex(64), payingAccount: this.merchant.classicAddress,
+      destination: destination.account,
+      destinationTag: this.faults.has('typed-tag-dropped') ? null : destination.tag,
+      destinationOrigin: this.faults.has('stated-as-sender') ? 'sender' : destination.origin,
+      attestation: destination.tag === null && confirmed && !this.faults.has('confirmation-not-recorded') ? 'own_wallet' : null,
+      createdBy: this.faults.has('no-creator') ? null : USER,
+      reference: this.hex(64), payingAccount: this.merchant.classicAddress,
       execution: null, bookedAt: null, bookingNote: null, findings: [], orderId: order.id, sourceHash: payment.hash, assetCode: payment.asset,
       createdLedger: this.ledgerIndex,
     };
@@ -395,22 +474,37 @@ export class RefundShop {
     return refund;
   }
 
-  /** The look at the paying account: every outgoing payment not seen yet is held against the refunds. */
+  /**
+   * The look at the paying account: every outgoing payment not seen yet is held against the refund
+   * its reference names, in the core's order (`RefundMatcher::againstReferenced()`): the destination,
+   * then the tag, then the amount; only a payment that fits in all three executes an open refund.
+   */
   private reconcile(): void {
     for (; this.seen < this.outgoing.length; this.seen++) {
       const sent = this.outgoing[this.seen];
       const refund = [...this.refunds.values()].find((r) => r.reference === sent.invoiceId);
       if (!refund) continue;
-      const exact = sent.to === refund.destination && (sent.tag ?? null) === refund.destinationTag && sent.asset === refund.assetCode && units(sent.amount) === units(refund.amount);
+      const tagFits = (sent.tag ?? null) === refund.destinationTag || this.faults.has('tagless-executes');
+      const amountFits = sent.asset === refund.assetCode && units(sent.amount) === units(refund.amount);
+      const exact = sent.to === refund.destination && tagFits && amountFits;
+      const finding = (code: string): void => {
+        refund.findings.push({ code, hash: sent.hash });
+        // A shop that books whatever it found for a refund, not only its execution.
+        if (this.faults.has('books-findings') && refund.bookedAt === null) this.book(refund);
+      };
       const executes = refund.status === 'awaiting_execution' && (exact || this.faults.has('any-amount-executes'));
       if (executes || (refund.status === 'cancelled' && exact && this.faults.has('cancelled-executes'))) {
         this.execute(refund, sent, 'reference', []);
-      } else if (refund.status === 'awaiting_execution') {
-        refund.findings.push({ code: 'amount_mismatch', hash: sent.hash });
+      } else if (sent.to !== refund.destination) {
+        finding('destination_mismatch');
+      } else if (!tagFits) {
+        finding(this.faults.has('mismatch-as-amount') ? 'amount_mismatch' : 'tag_mismatch');
+      } else if (!amountFits) {
+        finding('amount_mismatch');
       } else if (refund.status === 'cancelled') {
-        refund.findings.push({ code: 'after_cancel', hash: sent.hash });
+        finding('after_cancel');
       } else if (!this.faults.has('no-duplicate-finding')) {
-        refund.findings.push({ code: 'duplicate', hash: sent.hash });
+        finding('duplicate');
       }
     }
     for (const refund of this.refunds.values()) {
@@ -568,29 +662,31 @@ export class RefundShop {
       },
       refundPreview: async (placed: PlacedOrder, ask: RefundAsk): Promise<RefundPreviewView> => {
         const order = shop.order(placed);
-        const { notices, amount, payment } = shop.assess(order, ask);
+        const { notices, amount, payment, destination } = shop.assess(order, ask);
         // A preview that stores what it was asked about.
-        if (shop.faults.has('preview-creates') && payment) shop.store(order, ask.purpose, payment, amount ?? payment.amount, payment.sender);
+        if (shop.faults.has('preview-creates') && payment && destination) shop.store(order, ask.purpose, payment, amount ?? payment.amount, destination, ask.ownWalletConfirmed === true);
         const sourceTag = payment?.sourceTag ?? null;
         return {
-          allowed: !notices.some((n) => n.blocks), notices, amount, destination: payment?.sender ?? null,
+          allowed: !notices.some((n) => n.blocks), notices, amount, destination: destination?.account ?? null,
           // A preview that fills in the source tag as the refund's tag, or does not show it.
-          destinationTag: shop.faults.has('source-tag-filled-in') ? sourceTag : null,
+          destinationTag: shop.faults.has('source-tag-filled-in') ? sourceTag : (destination?.tag ?? null),
           sourceTag: shop.faults.has('source-tag-hidden') ? null : sourceTag,
         };
       },
       createRefund: async (placed: PlacedOrder, ask: RefundAsk): Promise<RefundAnswer> => {
         const order = shop.order(placed);
-        const { notices, amount, payment } = shop.assess(order, ask);
-        if (notices.some((n) => n.blocks) || !payment || amount === null) return { refused: notices };
-        // A shop that names another account than the sender, in the record and in the request alike.
-        const destination = shop.faults.has('refund-to-third') ? shop.third : payment.sender;
-        return { refund: shop.view(shop.store(order, ask.purpose, payment, amount, destination)) };
+        const { notices, amount, payment, destination } = shop.assess(order, ask);
+        if (notices.some((n) => n.blocks) || !payment || amount === null || !destination) return { refused: notices };
+        // A shop that names another account than the one asked for, in the record and in the request alike.
+        const to = shop.faults.has('refund-to-third') ? { ...destination, account: shop.third } : destination;
+        return { refund: shop.view(shop.store(order, ask.purpose, payment, amount, to, ask.ownWalletConfirmed === true)) };
       },
       refundStatus: async (refundId: string) => {
         shop.statusRequests++;
-        shop.reconcile();
-        return { refund: shop.view(shop.refunds.get(refundId) as Refund), sync: 'synced' };
+        const throttled = shop.throttledStatuses > 0;
+        if (throttled) shop.throttledStatuses--;
+        else shop.reconcile();
+        return { refund: shop.view(shop.refunds.get(refundId) as Refund), sync: throttled ? 'throttled' : 'synced' };
       },
       cancelRefund: async (refundId: string) => {
         shop.reconcile();
