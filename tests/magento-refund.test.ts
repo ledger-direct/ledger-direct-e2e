@@ -210,6 +210,18 @@ describe('the Magento driver and the refund routes', () => {
     await expect(driver().refundStatus(REFUND_ID)).rejects.toThrow(/sync is not a text/);
   });
 
+  it.each([
+    [`GET ${ROUTES}/orders/${ORDER.id}/payments`, (shop: MagentoDriver) => shop.receivedPayments(ORDER), error(404, 'order_not_found'), /listing the received payments answered 404: order_not_found$/],
+    [`POST ${ROUTES}/orders/${ORDER.id}/payments/refresh`, (shop: MagentoDriver) => shop.receivedPayments(ORDER, { refresh: true }), error(422, 'refunds_not_supported'), /listing the received payments answered 422: refunds_not_supported$/],
+    [`POST ${ROUTES}/refunds/preview`, (shop: MagentoDriver) => shop.refundPreview(ORDER, { sourceHash: SOURCE, purpose: 'order_refund', everything: true }), error(400, 'invalid_request', { field: 'destinationTag' }), /previewing the refund answered 400: invalid_request \(destinationTag\)$/],
+    [`POST ${ROUTES}/refunds/${REFUND_ID}/cancel`, (shop: MagentoDriver) => shop.cancelRefund(REFUND_ID), error(403, 'user_required'), /cancelling the refund answered 403: user_required$/],
+    [`POST ${ROUTES}/refunds/${REFUND_ID}/attach`, (shop: MagentoDriver) => shop.attachRefundHash(REFUND_ID, EXECUTION), error(404, 'refund_not_found'), /naming the transaction answered 404: refund_not_found$/],
+  ])('fails %s on an error of the route, with its word', async (route, call, answer, says) => {
+    answers[route] = answer;
+
+    await expect(call(driver())).rejects.toThrow(says);
+  });
+
   it('hands back the reason when a named transaction is refused', async () => {
     answers[`POST ${ROUTES}/refunds/${REFUND_ID}/attach`] = error(422, 'refund_refused', { notices: [{ code: 'transaction_mismatch', blocks: true, context: { field: 'destination' } }] });
 
