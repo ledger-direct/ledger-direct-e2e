@@ -474,7 +474,7 @@ foreach ($order->getInvoiceCollection() as $invoice) {
 echo json_encode([
   'id_order' => (int) $order->getEntityId(),
   'reference' => $order->getIncrementId(),
-  'state' => ['name' => $order->getStatus(), 'is_paid' => $order->getState() === 'processing', 'is_incomplete' => $order->getStatus() === 'ledger_direct_payment_incomplete', 'is_awaiting' => $order->getState() === 'pending_payment'],
+  'state' => ['name' => $order->getStatus(), 'is_paid' => $order->getState() === 'processing', 'is_incomplete' => $order->getStatus() === 'ledger_direct_payment_incomplete', 'is_awaiting' => $order->getState() === 'pending_payment', 'is_cancelled' => $order->getState() === \\Magento\\Sales\\Model\\Order::STATE_CANCELED],
   'payments' => $payments,
   'last_trans_id' => $payment->getLastTransId(),
   'total_paid_real' => (float) $order->getTotalPaid(),

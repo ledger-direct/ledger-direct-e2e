@@ -294,6 +294,18 @@ describe('Magento\'s order shown as refunded', () => {
     expect((await readPlatformState(shop, ORDER))?.refunded).toBe(false);
     expect(scripts[0]).toContain('getTotalRefunded()');
   });
+
+  it('says whether the order is cancelled, by Magento\'s own state constant', async () => {
+    const shop = new MagentoDriver({ baseUrl: 'http://shop.invalid', composeDir: '.' });
+    const scripts: string[] = [];
+    inContainer(shop, async (_command, script) => {
+      scripts.push(script ?? '');
+      return `${JSON.stringify({ id_order: 42, reference: ORDER.reference, state: { name: 'canceled', is_paid: false, is_incomplete: false, is_awaiting: false, is_cancelled: true }, payments: [], totals: { paid: '0.0000', refunded: '0.0000' }, intent: null })}\n`;
+    });
+
+    expect(await readPlatformState(shop, ORDER)).toMatchObject({ name: 'canceled', paid: false, cancelled: true, refunded: false });
+    expect(scripts[0]).toContain("'is_cancelled' => $order->getState() === \\Magento\\Sales\\Model\\Order::STATE_CANCELED");
+  });
 });
 
 describe('the cron\'s log line', () => {

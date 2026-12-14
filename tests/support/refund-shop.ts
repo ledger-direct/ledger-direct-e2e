@@ -52,6 +52,8 @@ export type Fault =
   | 'no-payment-after-refund' | 'after-includes-before' | 'payment-after-refund-twice' | 'scheduler-settles' | 'task-does-not-sync'
   // What the status says once the merchant refreshed the list of received payments.
   | 'refresh-drops-hold' | 'sum-gone-after-refresh' | 'net-amount-paid'
+  // The cancelled order of RF-18: close() leaves it as it was; a refresh shows it paid although it stays cancelled.
+  | 'close-does-not-cancel' | 'refresh-pays-cancelled'
   // The sender: its account and its payment, as the preview reads them (RF-05, RF-06, RF-10).
   | 'sender-misread' | 'quotes-native' | 'trustline-not-checked' | 'trustline-without-asset' | 'preview-creates'
   | 'require-dest-not-checked' | 'confirmation-overrides-sender' | 'wrong-shared-reason' | 'source-tag-not-checked' | 'source-tag-hidden' | 'source-tag-filled-in'
@@ -629,7 +631,7 @@ export class RefundShop {
       close: async (placed: PlacedOrder) => {
         const order = shop.order(placed);
         if (!shop.cancelsPaidOrders && shop.received(order) > 0n) throw new Error(`fake shop: order ${order.reference} has money on it and cannot be cancelled`);
-        order.state = 'cancelled';
+        if (!shop.faults.has('close-does-not-cancel')) order.state = 'cancelled';
       },
       safetyNet: async () => {
         if (!shop.faults.has('scheduler-ignores-refunds')) {
@@ -649,8 +651,9 @@ export class RefundShop {
         return { ran: 'the scheduler' };
       },
       orderState: async (placed: PlacedOrder) => {
-        const { state, payments } = shop.order(placed);
-        return { state: { name: state, is_paid: state === 'paid', is_incomplete: state === 'paid_partially', is_awaiting: state === 'open', is_refunded: state === 'refunded', is_refunded_partially: state === 'refunded_partially' }, payments: payments.map((p) => ({ transaction_id: p.hash })), intent: { hash: payments[payments.length - 1]?.hash } };
+        const { id, state, payments } = shop.order(placed);
+        const paidAfterRefresh = state === 'cancelled' && shop.faults.has('refresh-pays-cancelled') && shop.refreshed.has(id);
+        return { state: { name: state, is_paid: state === 'paid' || paidAfterRefresh, is_incomplete: state === 'paid_partially', is_awaiting: state === 'open', is_refunded: state === 'refunded', is_refunded_partially: state === 'refunded_partially', is_cancelled: state === 'cancelled' }, payments: payments.map((p) => ({ transaction_id: p.hash })), intent: { hash: payments[payments.length - 1]?.hash } };
       },
       receivedPayments: async (placed: PlacedOrder, options: { refresh?: boolean } = {}): Promise<ReceivedPaymentView[]> => {
         const order = shop.order(placed);
