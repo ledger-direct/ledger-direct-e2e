@@ -183,7 +183,7 @@ export const CASES: readonly CaseSpec[] = [
     summary: 'Pay part of an order, refund that payment and execute it, then pay the missing part with the request read before the refund; run the scheduled task.',
     expects: ['the status answers refund (executed), not settled, with what arrived as amount_paid', 'the order is not marked paid by itself', 'the new payment is listed among what the order received', 'the scheduled task records it once on the refund as the finding payment_after_refund'] },
   { id: 'RF-18', pays: true, needsMerchant: true, needsDriver: REFUND, title: 'A cancelled order that was paid', asset: 'XRP',
-    summary: 'Pay an order, cancel it, refund the payment.',
+    summary: 'Pay an order, cancel it, refund the payment. Where the platform cancels no paid order: cancel it first, then pay it with the request read before.',
     expects: ['the payment is listed and refundable although the order is cancelled'] },
   { id: 'RF-19', pays: true, needsIssuedAssets: 1, needsDriver: ['receivedPayments', 'refundPreview'], title: 'The customer paid through the ledger\'s exchange', asset: 'RLUSD',
     summary: 'Pay a token order by spending the native asset from an account without the trust line, preview a refund.',

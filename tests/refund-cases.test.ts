@@ -397,6 +397,58 @@ describe('the refresh in RF-17, after the scheduled task', () => {
   });
 });
 
+/** RF-18 where the platform cancels no paid order (Magento): the driver says so, and the case cancels before it pays. */
+describe('RF-18 on a platform that cancels no paid order', () => {
+  const magentoLike = (): RefundShop => Object.assign(new RefundShop(), { cancelsPaidOrders: false });
+
+  it('cancels the order first, pays it with the request read before, and refunds that payment', async () => {
+    const shop = magentoLike();
+    const { result } = await run('RF-18', shop);
+
+    expect(result.reason).toBeUndefined();
+    expect(result.outcome).toBe('pass');
+    expect(result.evidence.some((e) => /cancelled the order before it was paid/.test(e.text))).toBe(true);
+    // Nothing waits on a cancelled order: the merchant's refresh fetched the payment.
+    expect(shop.refreshes).toBe(1);
+    expect(shop.signedByMerchant).toHaveLength(1);
+  });
+
+  it('refreshes until the shop lists the payment, when it read the account a moment ago', async () => {
+    const shop = magentoLike();
+    shop.throttledRefreshes = 2;
+    const { result } = await run('RF-18', shop);
+
+    expect(result.outcome).toBe('pass');
+    expect(shop.refreshes).toBe(3);
+  });
+
+  it('fails where the driver does not say so: the shop refuses to cancel the paid order', async () => {
+    const shop = magentoLike();
+    const { result } = await run('RF-18', shop, { driver: { ...shop.driver(), cancelsPaidOrders: undefined } });
+
+    expect(result.outcome).toBe('fail');
+    expect(result.reason).toMatch(/has money on it and cannot be cancelled/);
+  });
+
+  it('still fails on a shop that does not refund a payment on a cancelled order', async () => {
+    const shop = magentoLike();
+    shop.faults.add('cancelled-order-not-refundable');
+    const { result } = await run('RF-18', shop);
+
+    expect(result.outcome).toBe('fail');
+    expect(result.reason).toMatch(/refundable in full although the order is cancelled/);
+  });
+
+  it('pays first and cancels after on a platform that cancels a paid order, without a refresh', async () => {
+    const shop = new RefundShop();
+    const { result } = await run('RF-18', shop);
+
+    expect(result.outcome).toBe('pass');
+    expect(result.evidence.some((e) => e.text === 'merchant cancelled the order')).toBe(true);
+    expect(shop.refreshes).toBe(0);
+  });
+});
+
 describe('the list of received payments, read as stored', () => {
   it('is not asked for where the list is read as stored: one request, no waiting', async () => {
     const shop = new RefundShop();

@@ -65,7 +65,8 @@ Twenty-one refund cases run: RF-01 to RF-18 and RF-20 to RF-22. They need a driv
 refund methods (`receivedPayments`, `refundPreview`, `createRefund`, `refundStatus`, `cancelRefund`,
 `attachRefundHash`, `refundNotice`);
 Shopware's has them, over the plugin's admin routes and logged in as a user, since the plugin refuses a
-caller that is no user. The cases read a refund's payment request as a wallet does
+caller that is no user; Magento's over the module's REST routes under `/V1/ledger-direct/` with an
+admin token, which the module asks for as well. The cases read a refund's payment request as a wallet does
 (`src/runner/refund-request.ts`) and refuse to pay one that is not test money: another network than the
 chain's testnet, no reference, a parameter the harness does not know. A request a wallet could not pay
 as written is refused as well, and nothing is rounded to fit: an address with a wrong checksum, a tag
@@ -81,7 +82,9 @@ gives the trust line up (it needs an issued asset), RF-06 pays an order and then
 RF-10 pays with a `SourceTag`. These three preview a refund and create none. RF-09 is RF-01 on Xahau
 and runs on a Xahau run only (`--chain XAHAU`); a run on another chain records it as skipped. RF-15
 runs the shop's scheduler and reads the list of received payments, which asks no node, so nothing but
-the scheduler can have found the payment.
+the scheduler can have found the payment. RF-18 cancels a paid order; where the driver says the
+platform cancels no paid order (`cancelsPaidOrders`: Magento cancels no invoiced one), it cancels the
+order first, pays it with the request read before and fetches that payment with the merchant's refresh.
 RF-11, RF-12 and RF-20 refund to an address the customer named: an account the case makes before the
 order and sends back to the treasury afterwards, as the run does with its receiving account. The core
 refuses an address that is not on the ledger, and the treasury sends the orders' payments, so it is
@@ -237,7 +240,7 @@ answer with the key or the state `refund` fails the case, and so does a schema-2
 | PrestaShop 9 | `prestashop.ts` | orders through the module's `dev/bin/e2e.php` inside the shop container; everything a customer does is HTTP. On `--chain XAHAU` it hands the chain to the helper on every command (module 0.6.0) |
 | Shopware 6.7 | `shopware.ts` | Store API for the order (guest registration, cart, order, handle-payment), Admin API for configuration, order state and cancelling; the scheduled task runs through the container's console. The only driver with a `headless` API (`quote` and `check` over the Store API, plugin 1.8.0), which PS-12 uses |
 | WooCommerce | `woocommerce.ts` | orders through WP-CLI in the stack's running `wp` container (a PHP script on stdin, as the gateway's `process_payment` would); page, status endpoint and the refresh form over HTTP; the Action Scheduler hook fired for the safety net. On `--chain XAHAU` it writes the `xahau_*` settings and orders with the `xah` payment type (plugin 1.5.0) |
-| Magento 2 | `magento.ts` | REST API for the order (guest cart, item, addresses, payment method), admin REST for order state and cancelling; configuration, cron job and throttle mark as PHP inside the `phpfpm` container; accepts the dev shop's self-signed certificate on its own connections to the shop only. On `--chain XAHAU` it writes the Xahau group and switches the XAH method (module 1.2.0) |
+| Magento 2 | `magento.ts` | REST API for the order (guest cart, item, addresses, payment method), admin REST for order state, cancelling and refunds (the module's routes); refunded in full or in part is read from the order's totals, not its state; configuration, cron job and throttle mark as PHP inside the `phpfpm` container; accepts the dev shop's self-signed certificate on its own connections to the shop only. On `--chain XAHAU` it writes the Xahau group and switches the XAH method (module 1.2.0) |
 
 The displayed amount is read off the page and never recomputed. That is the number a customer
 types into a wallet, and the one a rounding bug hides in.

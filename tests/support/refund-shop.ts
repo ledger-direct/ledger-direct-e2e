@@ -112,6 +112,11 @@ export class RefundShop {
   /** An account that is neither: where a shop with the fault `refund-to-third` sends a refund. */
   readonly third = Wallet.generate().classicAddress;
   readonly faults = new Set<Fault>();
+  /**
+   * False for a platform that cancels no paid order, as Magento cancels no invoiced one: close()
+   * refuses an order with money on it, and the driver says so (`cancelsPaidOrders`).
+   */
+  cancelsPaidOrders = true;
   /** Every payment the merchant's key signed, in order. */
   readonly signedByMerchant: PaymentRequest[] = [];
   /** How often a refund's status was asked for. */
@@ -620,7 +625,12 @@ export class RefundShop {
           ...(redirect === undefined ? {} : { redirect }),
         };
       },
-      close: async (placed: PlacedOrder) => { shop.order(placed).state = 'cancelled'; },
+      ...(shop.cancelsPaidOrders ? {} : { cancelsPaidOrders: false }),
+      close: async (placed: PlacedOrder) => {
+        const order = shop.order(placed);
+        if (!shop.cancelsPaidOrders && shop.received(order) > 0n) throw new Error(`fake shop: order ${order.reference} has money on it and cannot be cancelled`);
+        order.state = 'cancelled';
+      },
       safetyNet: async () => {
         if (!shop.faults.has('scheduler-ignores-refunds')) {
           shop.reconcile();

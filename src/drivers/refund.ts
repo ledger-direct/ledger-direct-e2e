@@ -1,4 +1,5 @@
-import type { RefundNotice, RefundPreviewView, RefundRecord, RefundView } from './driver.js';
+import type { ReceivedPaymentView, RefundAsk, RefundNotice, RefundPreviewView, RefundRecord, RefundView } from './driver.js';
+import { CaseSkipped } from '../runner/context.js';
 
 /**
  * Readers for what the core says about a refund, as every plugin hands it on unchanged:
@@ -107,6 +108,61 @@ export function readNotices(raw: unknown, field = 'notices'): RefundNotice[] {
     const context = Array.isArray(notice.context) && notice.context.length === 0 ? {} : object(notice.context, `${field}[${i}].context`);
     return { code: text(notice.code, `${field}[${i}].code`), blocks: notice.blocks, context };
   });
+}
+
+/**
+ * One payment in a plugin's list of what an order received (Shopware's and Magento's list it alike):
+ * `hash`, `sender`, `amount` as `{value, asset}`, `quotedAsset`, and `refunds` with what can still go
+ * back and the refunds, each `{refund, paymentUri}`, or the bare payload from Shopware's first refund
+ * routes. `at` names the entry in a failure.
+ */
+export function readReceivedPayment(raw: unknown, at: string): ReceivedPaymentView {
+  const payment = object(raw, at);
+  const hash = text(payment.hash, `${at}.hash`);
+  const sender = typeof payment.sender === 'string' ? payment.sender : fail(`${at}.sender`, 'a text');
+  if (typeof payment.quotedAsset !== 'boolean') throw new RefundPayloadError(`${at}.quotedAsset`, 'a boolean');
+  const amount = payment.amount as { value?: unknown; asset?: unknown } | undefined;
+  if (typeof amount?.value !== 'string' || typeof amount.asset !== 'string') throw new RefundPayloadError(`${at}.amount`, 'a value and an asset');
+  // A plugin from before the refund routes lists payments without this; the key is there from then on.
+  if (!('refunds' in payment)) throw new CaseSkipped('the plugin lists no refunds with the received payments (needs the refund routes)');
+  // Null where the core does not count the payment: nothing of it can go back.
+  const refunds = payment.refunds as { limits?: unknown; requests?: unknown } | null;
+  const limits: Record<string, string> = {};
+  if (refunds !== null) {
+    if (typeof refunds.limits !== 'object' || refunds.limits === null) throw new RefundPayloadError(`${at}.refunds.limits`, 'an object');
+    for (const [purpose, limit] of Object.entries(refunds.limits)) limits[purpose] = typeof limit === 'string' ? limit : fail(`${at}.refunds.limits.${purpose}`, 'a decimal as text');
+  }
+  const requests = refunds === null ? [] : list(refunds.requests, `${at}.refunds.requests`);
+  return {
+    hash,
+    sender,
+    amount: amount.value,
+    asset: amount.asset,
+    quotedAsset: payment.quotedAsset,
+    limits,
+    // With its payment request beside it, or, from Shopware's first refund routes, the payload alone.
+    refunds: requests.map((r) => (typeof r === 'object' && r !== null && 'refund' in r ? readRefundView(r) : readRefundRecord(r))),
+  };
+}
+
+function fail(field: string, expected: string): never {
+  throw new RefundPayloadError(field, expected);
+}
+
+/**
+ * What was asked, for the body of a preview or create route: typed values as text, as they were
+ * typed (LD-0092), a yes as a JSON boolean, and nothing that was not asked. A no is left out, which
+ * the routes read as no. The platform adds what the refund is filed under.
+ */
+export function refundAskFields(ask: RefundAsk): Record<string, string | boolean> {
+  const body: Record<string, string | boolean> = { sourceHash: ask.sourceHash, purpose: ask.purpose };
+  for (const field of ['amount', 'destination', 'destinationTag', 'destinationTagRepeat', 'reason'] as const) {
+    if (ask[field] !== undefined) body[field] = ask[field];
+  }
+  for (const flag of ['everything', 'ownWalletConfirmed'] as const) {
+    if (ask[flag] === true) body[flag] = true;
+  }
+  return body;
 }
 
 /** The core's preview of a request. */

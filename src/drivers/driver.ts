@@ -243,6 +243,13 @@ export interface Driver {
   refresh(order: PlacedOrder): Promise<void>;
   close(order: PlacedOrder): Promise<void>;
   /**
+   * Whether close() cancels an order that is paid. Absent: it does (Shopware cancels the order's
+   * transaction whatever its state). False where the platform refuses (Magento cancels no invoiced
+   * order): a case that needs a cancelled order with a payment on it (RF-18) cancels the order
+   * first and pays it afterwards, with the payment request read before.
+   */
+  readonly cancelsPaidOrders?: boolean;
+  /**
    * The assets the checkout offers right now on the configured chain, as a guest sees the
    * list of payment methods (PS-13…15). Absent on a platform that does not check the
    * receiving account yet: the cases are skipped there.
@@ -255,7 +262,7 @@ export interface Driver {
   accountFindings?(chain: string): Promise<AccountFinding[]>;
   /*
    * Refunds (the RF cases), over whatever the platform's back office uses: Shopware's admin
-   * API. All optional; a platform without them skips those cases. Every one of them acts as a
+   * API, Magento's REST API with an admin token. All optional; a platform without them skips those cases. Every one of them acts as a
    * user of the back office: a refund names who created it, and a caller that is no user is
    * refused by the plugin.
    */

@@ -302,6 +302,31 @@ export function expectArrived(ctx: CaseContext, status: StatusPayload, before: s
   }
 }
 
+/**
+ * An order the merchant cancelled, with a payment on it (RF-18): paid in full and then cancelled.
+ * Where the driver says the platform cancels no paid order (Magento cancels no invoiced one), it is
+ * cancelled first and paid afterwards with the request read before; nothing waits for that payment,
+ * so the merchant's refresh fetches it, until the shop lists it.
+ */
+async function cancelledWithPayment(ctx: CaseContext): Promise<{ order: PlacedOrder; paid: PaymentResult }> {
+  if (ctx.driver.cancelsPaidOrders !== false) {
+    const { order, paid } = await settledOrder(ctx);
+    await ctx.driver.close(order);
+    ctx.note('merchant cancelled the order');
+    return { order, paid };
+  }
+  const { order, page } = await ctx.placeOrder(ctx.ledger.nativeAsset);
+  await ctx.driver.close(order);
+  ctx.note(`merchant cancelled the order before it was paid: the ${ctx.driver.name} driver says the platform cancels no paid order`);
+  const paid = await ctx.pay(page, page.amountDisplayed);
+  const deadline = Date.now() + ctx.timeoutMs;
+  do {
+    if ((await shop(ctx).receivedPayments(order, { refresh: true })).some((p) => p.hash === paid.hash)) return { order, paid };
+    await sleep(pace.refundPollMs);
+  } while (Date.now() < deadline);
+  throw new Error(`timed out waiting for the shop to list the payment ${paid.hash.slice(0, 8)}… on the cancelled order`);
+}
+
 /** RF-01, and RF-09 on Xahau: a whole payment goes back to the sender. `request` looks at the refund's request before it is signed. */
 async function wholePaymentBack(ctx: CaseContext, request?: (refund: RefundView) => void): Promise<void> {
   const { order, paid } = await settledOrder(ctx);
@@ -662,9 +687,7 @@ const REFUND_CASES: Record<string, CaseRunner> = {
   },
 
   'RF-18': async (ctx) => {
-    const { order, paid } = await settledOrder(ctx);
-    await ctx.driver.close(order);
-    ctx.note('merchant cancelled the order');
+    const { order, paid } = await cancelledWithPayment(ctx);
     const payment = await received(ctx, order, paid.hash);
     ctx.expect(payment.limits.order_refund !== undefined && sameDecimal(payment.limits.order_refund, payment.amount), 'the payment is refundable in full although the order is cancelled');
 
