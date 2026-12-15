@@ -6,7 +6,7 @@ import { CaseContext } from '../src/runner/context.js';
 import { expectArrived, pace, REFUND_RUNNERS, requestOf } from '../src/runner/refund-cases.js';
 import { resolveCaseIds, runCases } from '../src/runner/run.js';
 import type { CaseResult } from '../src/report/report.js';
-import type { Driver, RefundAsk } from '../src/drivers/driver.js';
+import type { Driver, PlacedOrder, RefundAsk } from '../src/drivers/driver.js';
 import { readPlatformState } from '../src/drivers/platform.js';
 import { SCHEMAS } from '../src/drivers/status.js';
 import { treasurySeedVariable } from '../src/chains/index.js';
@@ -330,6 +330,7 @@ describe('a shop that breaks a rule fails the case for it', () => {
     ['refresh-drops-hold', 'RF-17', /after the refresh the status still answers refund \(executed\) \(settled\)/],
     ['sum-gone-after-refresh', 'RF-17', /with the late payment stored the status still names what arrived as amount_paid \(nothing;/],
     ['cancelled-order-not-refundable', 'RF-18', /refundable in full although the order is cancelled/],
+    ['close-does-not-cancel', 'RF-18', /the platform shows the order cancelled after the merchant cancelled it \(paid\)/],
     ['no-hold', 'RF-22', /the payment page shows that a refund is being processed/],
     ['hold-as-waiting', 'RF-22', /the status answers refund \(open\) \(waiting\)/],
     ['hold-swapped', 'RF-22', /the status answers refund \(open\) \(refund executed\)/],
@@ -394,6 +395,106 @@ describe('the refresh in RF-17, after the scheduled task', () => {
     expect(result.outcome).toBe('fail');
     expect(result.reason).toMatch(/the scheduler records the late payment on the refund as the finding payment_after_refund/);
     expect(shop.refreshes).toBe(0);
+  });
+});
+
+/** RF-18 where the platform cancels no paid order (Magento): the driver says so, and the case cancels before it pays. */
+describe('RF-18 on a platform that cancels no paid order', () => {
+  const magentoLike = (): RefundShop => Object.assign(new RefundShop(), { cancelsPaidOrders: false });
+  /** The shop's driver without the platform's word on whether the order is cancelled, as Shopware's driver is. */
+  const silentOnCancelled = (shop: RefundShop): Driver => {
+    const driver = shop.driver() as Driver & { orderState: (order: PlacedOrder) => Promise<Record<string, unknown>> };
+    const orderState = driver.orderState;
+    return Object.assign(driver, {
+      orderState: async (order: PlacedOrder) => {
+        const raw = await orderState(order);
+        const { is_cancelled: _unsaid, ...state } = raw.state as Record<string, unknown>;
+        return { ...raw, state };
+      },
+    });
+  };
+
+  it('cancels the order first, pays it with the request read before, and refunds that payment', async () => {
+    const shop = magentoLike();
+    const { result } = await run('RF-18', shop);
+
+    expect(result.reason).toBeUndefined();
+    expect(result.outcome).toBe('pass');
+    expect(result.evidence.some((e) => /cancelled the order before it was paid/.test(e.text))).toBe(true);
+    expect(result.evidence.map((e) => e.text).filter((t) => t.startsWith('ok: the platform'))).toEqual([
+      'ok: the platform shows the order cancelled after the merchant cancelled it (cancelled)',
+      'ok: the platform shows the order cancelled after the refresh fetched the payment (cancelled)',
+      'ok: the platform does not show the cancelled order paid after the refresh fetched the payment (cancelled)',
+    ]);
+    // Nothing waits on a cancelled order: the merchant's refresh fetched the payment.
+    expect(shop.refreshes).toBe(1);
+    expect(shop.signedByMerchant).toHaveLength(1);
+  });
+
+  it('refreshes until the shop lists the payment, when it read the account a moment ago', async () => {
+    const shop = magentoLike();
+    shop.throttledRefreshes = 2;
+    const { result } = await run('RF-18', shop);
+
+    expect(result.outcome).toBe('pass');
+    expect(shop.refreshes).toBe(3);
+  });
+
+  it('fails where the driver does not say so: the shop refuses to cancel the paid order', async () => {
+    const shop = magentoLike();
+    const { result } = await run('RF-18', shop, { driver: { ...shop.driver(), cancelsPaidOrders: undefined } });
+
+    expect(result.outcome).toBe('fail');
+    expect(result.reason).toMatch(/has money on it and cannot be cancelled/);
+  });
+
+  it('still fails on a shop that does not refund a payment on a cancelled order', async () => {
+    const shop = magentoLike();
+    shop.faults.add('cancelled-order-not-refundable');
+    const { result } = await run('RF-18', shop);
+
+    expect(result.outcome).toBe('fail');
+    expect(result.reason).toMatch(/refundable in full although the order is cancelled/);
+  });
+
+  it('pays first and cancels after on a platform that cancels a paid order, without a refresh', async () => {
+    const shop = new RefundShop();
+    const { result } = await run('RF-18', shop);
+
+    expect(result.outcome).toBe('pass');
+    expect(result.evidence.some((e) => e.text === 'merchant cancelled the order')).toBe(true);
+    expect(result.evidence.some((e) => e.text === 'ok: the platform shows the order cancelled after the merchant cancelled it (cancelled)')).toBe(true);
+    expect(shop.refreshes).toBe(0);
+  });
+
+  it.each([
+    ['close-does-not-cancel', /the platform shows the order cancelled after the merchant cancelled it \(open\)/, 0],
+    ['refresh-settles', /the platform shows the order cancelled after the refresh fetched the payment \(paid\)/, 1],
+    ['refresh-pays-cancelled', /the platform does not show the cancelled order paid after the refresh fetched the payment \(cancelled\)/, 1],
+  ] as const)('stops before any refund where the order is not shown cancelled and unpaid: %s', async (fault, says, refreshes) => {
+    const shop = magentoLike();
+    shop.faults.add(fault);
+    const { result } = await run('RF-18', shop);
+
+    expect(result.outcome).toBe('fail');
+    expect(result.reason).toMatch(says);
+    expect(shop.refreshes).toBe(refreshes);
+    expect(shop.created).toBe(0);
+    expect(shop.signedByMerchant).toEqual([]);
+  });
+
+  it.each([
+    ['cancels no paid order', magentoLike, 2],
+    ['cancels a paid order', () => new RefundShop(), 1],
+  ] as const)('notes, and does not fail, where the driver does not say whether the order is cancelled (a platform that %s)', async (_platform, make, notes) => {
+    const shop = make();
+    shop.faults.add('close-does-not-cancel');
+    if (!shop.cancelsPaidOrders) shop.faults.add('refresh-pays-cancelled');
+    const { result } = await run('RF-18', shop, { driver: silentOnCancelled(shop) });
+
+    expect(result.reason).toBeUndefined();
+    expect(result.outcome).toBe('pass');
+    expect(result.evidence.filter((e) => /^not checked after .*: the [\w-]+ driver does not say whether the platform shows the order cancelled$/.test(e.text))).toHaveLength(notes);
   });
 });
 

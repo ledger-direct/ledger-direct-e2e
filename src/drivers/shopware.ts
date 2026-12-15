@@ -6,7 +6,7 @@ import { INTERLEDGER_ASSETS } from '../chains/interledger/assets.js';
 import { httpFetch } from '../http.js';
 import { orderChain } from './chains.js';
 import { readPaymentPage, readRefundNotice } from './page.js';
-import { readNotices, readPreview, readRefundRecord, readRefundView, RefundPayloadError } from './refund.js';
+import { readNotices, readPreview, readReceivedPayment, readRefundView, refundAskFields, RefundPayloadError } from './refund.js';
 import { CaseSkipped } from '../runner/context.js';
 
 const run = promisify(execFile);
@@ -87,57 +87,17 @@ export function readShopwareReceivedPayments(raw: unknown): { payments: Received
     if (transaction.refundsUnreadable === true) throw new Error('Shopware: the shop could not read its refund table for this order');
     if (!Array.isArray(transaction.payments)) return fail(`transactions[${t}].payments`, 'a list');
     transaction.payments.forEach((row, p) => {
-      const at = `transactions[${t}].payments[${p}]`;
-      const payment = row as { hash?: unknown; sender?: unknown; quotedAsset?: unknown; amount?: { value?: unknown; asset?: unknown }; refunds?: unknown };
-      if (typeof payment.hash !== 'string' || payment.hash === '') return fail(`${at}.hash`, 'a text');
-      const hash = payment.hash;
-      if (typeof payment.sender !== 'string') return fail(`${at}.sender`, 'a text');
-      if (typeof payment.quotedAsset !== 'boolean') return fail(`${at}.quotedAsset`, 'a boolean');
-      if (typeof payment.amount?.value !== 'string' || typeof payment.amount.asset !== 'string') return fail(`${at}.amount`, 'a value and an asset');
-      // A plugin from before the refund routes lists payments without this; the key is there from then on.
-      if (!('refunds' in payment)) throw new CaseSkipped('the plugin lists no refunds with the received payments (needs the refund routes)');
-      // Null where the core does not count the payment: nothing of it can go back.
-      const refunds = payment.refunds as { limits?: unknown; requests?: unknown } | null;
-      const limits: Record<string, string> = {};
-      if (refunds !== null) {
-        if (typeof refunds.limits !== 'object' || refunds.limits === null) return fail(`${at}.refunds.limits`, 'an object');
-        for (const [purpose, limit] of Object.entries(refunds.limits)) {
-          if (typeof limit !== 'string') return fail(`${at}.refunds.limits.${purpose}`, 'a decimal as text');
-          limits[purpose] = limit;
-        }
-        if (!Array.isArray(refunds.requests)) return fail(`${at}.refunds.requests`, 'a list');
-      }
-      payments.push({
-        hash,
-        sender: payment.sender,
-        amount: payment.amount.value,
-        asset: payment.amount.asset,
-        quotedAsset: payment.quotedAsset,
-        limits,
-        refunds: refunds === null ? [] : (refunds.requests as unknown[]).map(readListedRefund),
-      });
-      transactionByHash.set(hash, orderTransactionId);
+      const payment = readReceivedPayment(row, `transactions[${t}].payments[${p}]`);
+      payments.push(payment);
+      transactionByHash.set(payment.hash, orderTransactionId);
     });
   });
   return { payments, transactionByHash };
 }
 
-/** A refund in the list: with its payment request beside it, or, from the first refund routes, the payload alone. */
-function readListedRefund(raw: unknown): ReceivedPaymentView['refunds'][number] {
-  return typeof raw === 'object' && raw !== null && 'refund' in raw ? readRefundView(raw) : readRefundRecord(raw);
-}
-
-/** The body of the preview and the create route: what was asked, as text, and nothing that was not. */
+/** The body of the preview and the create route: the order transaction, and what was asked (refundAskFields). */
 export function refundAskBody(orderTransactionId: string, ask: RefundAsk): Record<string, string | boolean> {
-  const body: Record<string, string | boolean> = { orderTransactionId, sourceHash: ask.sourceHash, purpose: ask.purpose };
-  for (const field of ['amount', 'destination', 'destinationTag', 'destinationTagRepeat', 'reason'] as const) {
-    if (ask[field] !== undefined) body[field] = ask[field];
-  }
-  // A yes is sent as a JSON boolean; a no is left out, which the routes read as no.
-  for (const flag of ['everything', 'ownWalletConfirmed'] as const) {
-    if (ask[flag] === true) body[flag] = true;
-  }
-  return body;
+  return { orderTransactionId, ...refundAskFields(ask) };
 }
 
 const CONFIG_PREFIX = 'LedgerDirect.config.';

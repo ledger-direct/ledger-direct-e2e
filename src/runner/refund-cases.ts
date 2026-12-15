@@ -302,6 +302,54 @@ export function expectArrived(ctx: CaseContext, status: StatusPayload, before: s
   }
 }
 
+/**
+ * An order the merchant cancelled, with a payment on it (RF-18): paid in full and then cancelled.
+ * Where the driver says the platform cancels no paid order (Magento cancels no invoiced one), it is
+ * cancelled first and paid afterwards with the request read before; nothing waits for that payment,
+ * so the merchant's refresh fetches it, until the shop lists it. Before any refund the platform must
+ * show the order cancelled (expectCancelled): after the merchant cancelled it and, where it was
+ * cancelled before it was paid, again once the refresh fetched the payment, and not paid either.
+ */
+async function cancelledWithPayment(ctx: CaseContext): Promise<{ order: PlacedOrder; paid: PaymentResult }> {
+  if (ctx.driver.cancelsPaidOrders !== false) {
+    const { order, paid } = await settledOrder(ctx);
+    await ctx.driver.close(order);
+    ctx.note('merchant cancelled the order');
+    await expectCancelled(ctx, order, 'after the merchant cancelled it');
+    return { order, paid };
+  }
+  const { order, page } = await ctx.placeOrder(ctx.ledger.nativeAsset);
+  await ctx.driver.close(order);
+  ctx.note(`merchant cancelled the order before it was paid: the ${ctx.driver.name} driver says the platform cancels no paid order`);
+  await expectCancelled(ctx, order, 'after the merchant cancelled it');
+  const paid = await ctx.pay(page, page.amountDisplayed);
+  const deadline = Date.now() + ctx.timeoutMs;
+  do {
+    if ((await shop(ctx).receivedPayments(order, { refresh: true })).some((p) => p.hash === paid.hash)) {
+      await expectCancelled(ctx, order, 'after the refresh fetched the payment', { unpaid: true });
+      return { order, paid };
+    }
+    await sleep(pace.refundPollMs);
+  } while (Date.now() < deadline);
+  throw new Error(`timed out waiting for the shop to list the payment ${paid.hash.slice(0, 8)}… on the cancelled order`);
+}
+
+/**
+ * RF-18's premise: the platform shows the order cancelled, and with `unpaid` not paid either (a
+ * refresh that fetches a payment on a cancelled order must not settle it). Where the driver does not
+ * say whether the order is cancelled, that is noted and the case goes on.
+ */
+async function expectCancelled(ctx: CaseContext, order: PlacedOrder, when: string, { unpaid = false }: { unpaid?: boolean } = {}): Promise<void> {
+  const state = await readPlatformState(ctx.driver, order);
+  if (state?.cancelled === undefined) {
+    ctx.note(`not checked ${when}: the ${ctx.driver.name} driver does not say whether the platform shows the order cancelled`);
+    return;
+  }
+  ctx.evidence.push({ kind: 'state', text: `order state "${state.name ?? '?'}" ${when}` });
+  ctx.expect(state.cancelled, `the platform shows the order cancelled ${when} (${state.name ?? '?'})`);
+  if (unpaid) ctx.expect(!state.paid, `the platform does not show the cancelled order paid ${when} (${state.name ?? '?'})`);
+}
+
 /** RF-01, and RF-09 on Xahau: a whole payment goes back to the sender. `request` looks at the refund's request before it is signed. */
 async function wholePaymentBack(ctx: CaseContext, request?: (refund: RefundView) => void): Promise<void> {
   const { order, paid } = await settledOrder(ctx);
@@ -662,9 +710,7 @@ const REFUND_CASES: Record<string, CaseRunner> = {
   },
 
   'RF-18': async (ctx) => {
-    const { order, paid } = await settledOrder(ctx);
-    await ctx.driver.close(order);
-    ctx.note('merchant cancelled the order');
+    const { order, paid } = await cancelledWithPayment(ctx);
     const payment = await received(ctx, order, paid.hash);
     ctx.expect(payment.limits.order_refund !== undefined && sameDecimal(payment.limits.order_refund, payment.amount), 'the payment is refundable in full although the order is cancelled');
 

@@ -2,9 +2,11 @@ import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { Agent, Pool } from 'undici';
-import type { AccountFinding, Driver, OrderOptions, PaymentPageView, PlacedOrder, Product, ShopConfig, StatusPayload } from './driver.js';
+import type { AccountFinding, Driver, OrderOptions, PaymentPageView, PlacedOrder, Product, ReceivedPaymentView, RefundAnswer, RefundAsk, RefundPreviewView, RefundView, ShopConfig, StatusPayload } from './driver.js';
+import { decimalUnits } from '../amounts.js';
 import { httpFetch } from '../http.js';
-import { readPaymentPage } from './page.js';
+import { readPaymentPage, readRefundNotice } from './page.js';
+import { readNotices, readPreview, readReceivedPayment, readRefundView, refundAskFields, RefundPayloadError } from './refund.js';
 import { CaseSkipped } from '../runner/context.js';
 import { orderChain } from './chains.js';
 import { throttleKeys } from './throttle.js';
@@ -62,6 +64,73 @@ const TRANSACTION_REPOSITORY: Record<string, string> = {
 const CRON_JOB = 'ledger_direct_settle_pending_orders';
 const SYSTEM_LOG = '/var/www/html/var/log/system.log';
 const SETTLEMENT_LOG_LINE = 'LedgerDirect: scheduled settlement run';
+const REFUND_ROUTES = '/rest/V1/ledger-direct';
+
+/** The counts of the cron's refund phase in its log line, under `refunds`, as Shopware's scheduled task logs them. */
+const REFUND_RUN_KEYS = ['accounts', 'incomplete', 'executed', 'findings', 'unreachable', 'booked', 'failed', 'payments_after_refund'] as const;
+
+/**
+ * What the cron's log line `LedgerDirect: scheduled settlement run` says (the message, then its
+ * context as JSON): whether it synced an account, how many orders it checked and settled, and, from
+ * a module whose cron follows up refunds, the counts of that phase as `refunds`. A line without
+ * `refunds` gives a summary without it.
+ */
+export function readSettlementRun(line: string): Record<string, unknown> {
+  const json = line.match(/\{.*\}/)?.[0];
+  const logged = json ? (JSON.parse(json) as { accounts_synced?: number; checked?: number; settled?: number; refunds?: unknown }) : {};
+  const summary: Record<string, unknown> = { synced: (logged.accounts_synced ?? 0) > 0, checked: logged.checked, settled: logged.settled };
+  const refunds = logged.refunds;
+  if (typeof refunds === 'object' && refunds !== null && !Array.isArray(refunds)) {
+    const counts = refunds as Record<string, unknown>;
+    summary.refunds = Object.fromEntries(REFUND_RUN_KEYS.filter((key) => typeof counts[key] === 'number').map((key) => [key, counts[key]]));
+  }
+  return summary;
+}
+
+/**
+ * Whether Magento shows the order as refunded, from its totals in the order's currency: in full once
+ * the credit memos reach what was paid, in part below that. Not from the state: an order with goods
+ * still to ship stays `processing` after a full credit memo. An order nobody paid (never invoiced,
+ * nothing paid) is refunded in neither way, whatever was booked on it.
+ */
+export function magentoRefunded(totalPaid: string, totalRefunded: string): { is_refunded: boolean; is_refunded_partially: boolean } {
+  const paid = decimalUnits(totalPaid);
+  const refunded = decimalUnits(totalRefunded);
+  if (paid === null || refunded === null) throw new Error(`Magento: order totals that are no decimals (paid "${totalPaid}", refunded "${totalRefunded}")`);
+  return { is_refunded: paid > 0n && refunded >= paid, is_refunded_partially: refunded > 0n && refunded < paid };
+}
+
+/**
+ * The module's list of what an order received (`GET /V1/ledger-direct/orders/:orderId/payments`): an
+ * order has one payment record, so its payments are at the top, each read as Shopware's are.
+ */
+export function readMagentoReceivedPayments(raw: unknown): ReceivedPaymentView[] {
+  const answer = raw as { refundsUnreadable?: unknown; payments?: unknown } | null;
+  if (answer?.refundsUnreadable === true) throw new Error('Magento: the shop could not read its refund table for this order');
+  if (!Array.isArray(answer?.payments)) throw new RefundPayloadError('payments', 'a list');
+  return answer.payments.map((row, p) => readReceivedPayment(row, `payments[${p}]`));
+}
+
+/** The body of the preview and the create route: the order's entity id as text, and what was asked (refundAskFields). */
+export function magentoRefundBody(orderId: string, ask: RefundAsk): Record<string, string | boolean> {
+  return { orderId, ...refundAskFields(ask) };
+}
+
+/** A refund route's answer: its status and its body, null for one that is no JSON. */
+interface RouteAnswer { status: number; body: unknown }
+
+/** The word of a refund route's error (`parameters.error`); undefined for an answer that is not one of the routes' own. */
+function errorWord(answer: RouteAnswer): string | undefined {
+  const word = (answer.body as { parameters?: { error?: unknown } } | null)?.parameters?.error;
+  return typeof word === 'string' ? word : undefined;
+}
+
+function unexpected(what: string, answer: RouteAnswer): Error {
+  const word = errorWord(answer);
+  const field = (answer.body as { parameters?: { field?: unknown } } | null)?.parameters?.field;
+  const reason = word === undefined ? JSON.stringify(answer.body).slice(0, 300) : `${word}${typeof field === 'string' ? ` (${field})` : ''}`;
+  return new Error(`Magento: ${what} answered ${answer.status}: ${reason}`);
+}
 
 /** Bootstraps Magento in a PHP script fed to the container; $argv[1..] are the arguments. */
 const BOOTSTRAP = `<?php
@@ -100,6 +169,8 @@ export function magentoSettings(config: ShopConfig): { chain: string; settings: 
  */
 export class MagentoDriver implements Driver {
   readonly name = 'magento' as const;
+  /** Magento cancels no invoiced order: close() answers false for a paid one. */
+  readonly cancelsPaidOrders = false;
 
   private adminToken?: string;
   private account?: string;
@@ -275,9 +346,87 @@ echo json_encode(['findings' => array_map(static fn ($f) => ['code' => $f->code,
     if (ok !== true) throw new Error(`Magento: cancel of order ${order.id} answered ${JSON.stringify(ok)}`);
   }
 
+  /*
+   * Refunds, over the module's REST routes under /V1/ledger-direct/ with the admin token the driver
+   * logs in with: a refund names who created it, and the routes refuse a caller that is no admin user
+   * (an integration's token) with 403 `user_required`. Magento answers every success with 200 and an
+   * error as `{message, parameters}`, its word in `parameters.error`; the methods give the cases the
+   * meanings the Shopware driver gives them.
+   */
+
+  async receivedPayments(order: PlacedOrder, options: { refresh?: boolean } = {}): Promise<ReceivedPaymentView[]> {
+    const what = 'listing the received payments';
+    const answer = await this.refundRoute(options.refresh ? 'POST' : 'GET', `${REFUND_ROUTES}/orders/${order.id}/payments${options.refresh ? '/refresh' : ''}`, undefined, what);
+    if (answer.status !== 200) throw unexpected(what, answer);
+    // A refresh that could not read the ledger answers the list from before; a case must not take that for "nothing arrived".
+    if (options.refresh && (answer.body as { sync?: unknown } | null)?.sync === 'failed') throw new Error('Magento: the shop could not read the ledger for the refresh; the list may lack payments');
+    return readMagentoReceivedPayments(answer.body);
+  }
+
+  async refundPreview(order: PlacedOrder, ask: RefundAsk): Promise<RefundPreviewView> {
+    const what = 'previewing the refund';
+    const answer = await this.refundRoute('POST', `${REFUND_ROUTES}/refunds/preview`, magentoRefundBody(order.id, ask), what);
+    if (answer.status !== 200) throw unexpected(what, answer);
+    return readPreview((answer.body as { preview?: unknown } | null)?.preview);
+  }
+
+  async createRefund(order: PlacedOrder, ask: RefundAsk): Promise<RefundAnswer> {
+    const what = 'creating the refund';
+    return this.refundOrRefusal(what, await this.refundRoute('POST', `${REFUND_ROUTES}/refunds`, magentoRefundBody(order.id, ask), what));
+  }
+
+  async refundStatus(refundId: string): Promise<{ refund: RefundView; sync: string }> {
+    const what = 'reading the refund';
+    const answer = await this.refundRoute('GET', `${REFUND_ROUTES}/refunds/${refundId}`, undefined, what);
+    if (answer.status !== 200) throw unexpected(what, answer);
+    const sync = (answer.body as { sync?: unknown } | null)?.sync;
+    if (typeof sync !== 'string') throw new RefundPayloadError('sync', 'a text');
+    return { refund: readRefundView(answer.body), sync };
+  }
+
+  async cancelRefund(refundId: string): Promise<{ refund: RefundView; outcome: string }> {
+    const what = 'cancelling the refund';
+    const answer = await this.refundRoute('POST', `${REFUND_ROUTES}/refunds/${refundId}/cancel`, undefined, what);
+    if (answer.status !== 200) throw unexpected(what, answer);
+    const outcome = (answer.body as { outcome?: unknown } | null)?.outcome;
+    if (typeof outcome !== 'string') throw new RefundPayloadError('outcome', 'a text');
+    return { refund: readRefundView(answer.body), outcome };
+  }
+
+  async attachRefundHash(refundId: string, hash: string): Promise<RefundAnswer> {
+    const what = 'naming the transaction';
+    return this.refundOrRefusal(what, await this.refundRoute('POST', `${REFUND_ROUTES}/refunds/${refundId}/attach`, { hash }, what));
+  }
+
+  /** The order's payment page, read for the notice that stands in for the payment request while a refund holds the order. */
+  async refundNotice(order: PlacedOrder): Promise<'open' | 'executed' | null> {
+    const response = await this.shopFetch(this.pageUrl(order), { redirect: 'manual' });
+    return response.status === 200 ? readRefundNotice(await response.text()) : null;
+  }
+
+  /** The refund the route answered with (200), or the core's reasons for refusing it (422 `refund_refused`). */
+  private refundOrRefusal(what: string, answer: RouteAnswer): RefundAnswer {
+    if (answer.status === 200) return { refund: readRefundView(answer.body) };
+    if (answer.status === 422 && errorWord(answer) === 'refund_refused') {
+      return { refused: readNotices((answer.body as { parameters: { notices?: unknown } }).parameters.notices, 'parameters.notices') };
+    }
+    throw unexpected(what, answer);
+  }
+
   /**
-   * The cron job, run once regardless of its schedule. What it did is read back from the
-   * line it logs (accounts synced, orders checked and settled); absent when the log has none.
+   * One of the module's refund routes, whatever it answers. A 404 that is not the route's own (those
+   * name their word) is Magento's "no such route": the module has no refunds, and the case is skipped.
+   */
+  private async refundRoute(method: string, path: string, body: unknown, what: string): Promise<RouteAnswer> {
+    const answer = await this.raw(method, path, body, await this.token());
+    if (answer.status === 404 && errorWord(answer) === undefined) throw new CaseSkipped(`the module has no route for ${what} (needs the refund routes)`);
+    return { status: answer.status, body: answer.body };
+  }
+
+  /**
+   * The cron job, run once regardless of its schedule. What it did is read back from the line it
+   * logs (readSettlementRun: accounts synced, orders checked and settled, refunds followed up);
+   * absent when the log has none.
    */
   async safetyNet(): Promise<unknown> {
     const before = await this.settlementLogLines();
@@ -286,15 +435,7 @@ $om->get(\\Magento\\Framework\\App\\State::class)->setAreaCode('crontab');
 $om->get(\\Hardcastle\\LedgerDirect\\Cron\\SettlePendingOrders::class)->execute();
 echo json_encode(['ran' => '${CRON_JOB}']), "\\n";`);
     const after = await this.settlementLogLines();
-    const summary: Record<string, unknown> = { ran: CRON_JOB };
-    if (after.count > before.count && after.last) {
-      const json = after.last.match(/\{.*\}/)?.[0];
-      const logged = json ? (JSON.parse(json) as { accounts_synced?: number; checked?: number; settled?: number }) : {};
-      summary.synced = (logged.accounts_synced ?? 0) > 0;
-      summary.checked = logged.checked;
-      summary.settled = logged.settled;
-    }
-    return summary;
+    return after.count > before.count && after.last ? { ran: CRON_JOB, ...readSettlementRun(after.last) } : { ran: CRON_JOB };
   }
 
   /**
@@ -314,9 +455,12 @@ echo json_encode(['value' => $value]), "\\n";`, JSON.stringify(throttleKeys(this
     return r.value === null ? 0 : Number.parseInt(String(r.value), 10);
   }
 
-  /** Evidence for the report and the platform-state checks of the cases. */
+  /**
+   * Evidence for the report and the platform-state checks of the cases. Refunded in full or in part
+   * is read from the order's totals (magentoRefunded), which PHP hands over as text.
+   */
   async orderState(order: PlacedOrder): Promise<Record<string, unknown>> {
-    return (await this.php(`${BOOTSTRAP}
+    const raw = (await this.php(`${BOOTSTRAP}
 $om->get(\\Magento\\Framework\\App\\State::class)->setAreaCode('frontend');
 $order = $om->get(\\Magento\\Sales\\Api\\OrderRepositoryInterface::class)->get((int) $argv[1]);
 $payment = $order->getPayment();
@@ -330,12 +474,14 @@ foreach ($order->getInvoiceCollection() as $invoice) {
 echo json_encode([
   'id_order' => (int) $order->getEntityId(),
   'reference' => $order->getIncrementId(),
-  'state' => ['name' => $order->getStatus(), 'is_paid' => $order->getState() === 'processing', 'is_incomplete' => $order->getStatus() === 'ledger_direct_payment_incomplete', 'is_awaiting' => $order->getState() === 'pending_payment'],
+  'state' => ['name' => $order->getStatus(), 'is_paid' => $order->getState() === 'processing', 'is_incomplete' => $order->getStatus() === 'ledger_direct_payment_incomplete', 'is_awaiting' => $order->getState() === 'pending_payment', 'is_cancelled' => $order->getState() === \\Magento\\Sales\\Model\\Order::STATE_CANCELED],
   'payments' => $payments,
   'last_trans_id' => $payment->getLastTransId(),
   'total_paid_real' => (float) $order->getTotalPaid(),
+  'totals' => ['paid' => sprintf('%.4F', (float) $order->getTotalPaid()), 'refunded' => sprintf('%.4F', (float) $order->getTotalRefunded())],
   'intent' => $intent,
-]), "\\n";`, order.id)) as Record<string, unknown>;
+]), "\\n";`, order.id)) as Record<string, unknown> & { state: Record<string, unknown>; totals: { paid: string; refunded: string } };
+    return { ...raw, state: { ...raw.state, ...magentoRefunded(raw.totals.paid, raw.totals.refunded) } };
   }
 
   // --- helpers ---------------------------------------------------------
@@ -434,12 +580,24 @@ echo json_encode(['hashes' => array_map(static fn ($t) => $t->hash, $transaction
   }
 
   private async request(method: string, path: string, body?: unknown, token?: string): Promise<unknown> {
+    const answer = await this.raw(method, path, body, token);
+    if (answer.status < 200 || answer.status >= 300) throw new Error(`Magento REST ${method} ${path} answered ${answer.status}: ${answer.text.slice(0, 300)}`);
+    return answer.text ? JSON.parse(answer.text) : null;
+  }
+
+  /** A REST answer whatever its status, for the refund routes, whose refusals are answers too; a body that is no JSON reads as null. */
+  private async raw(method: string, path: string, body: unknown, token?: string): Promise<RouteAnswer & { text: string }> {
     const headers: Record<string, string> = { Accept: 'application/json', 'Content-Type': 'application/json' };
     if (token) headers.Authorization = `Bearer ${token}`;
     const response = await this.shopFetch(`${this.options.baseUrl}${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
     const text = await response.text();
-    if (!response.ok) throw new Error(`Magento REST ${method} ${path} answered ${response.status}: ${text.slice(0, 300)}`);
-    return text ? JSON.parse(text) : null;
+    let parsed: unknown = null;
+    try {
+      parsed = text ? JSON.parse(text) : null;
+    } catch {
+      // An error page, kept as its text.
+    }
+    return { status: response.status, body: parsed, text };
   }
 
   private async token(): Promise<string> {
