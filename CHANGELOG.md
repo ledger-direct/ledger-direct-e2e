@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- XRPL and Xahau: a ledger client that sat unused for a minute answers a ping before it is reused, or is replaced.
 - The Magento driver has the refund methods, over the module's REST routes; RF-18 cancels before it pays
   where the platform cancels no paid order.
 - RF-08 and RF-12 fail when the shop does not withdraw their refund; a failed case keeps its own reason.
