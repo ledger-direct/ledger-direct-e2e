@@ -57,13 +57,32 @@ export const TRY_PRESETS: Record<Target, TryPreset> = {
   },
 };
 
+/** The chains a try stack takes payments on: XRP, RLUSD and USDC on the XRP Ledger, XAH on Xahau. */
+export const TRY_CHAINS = ['XRPL', 'XAHAU'] as const;
+export type TryChain = (typeof TRY_CHAINS)[number];
+
+export function isTryChain(chain: string): chain is TryChain {
+  return (TRY_CHAINS as readonly string[]).includes(chain);
+}
+
 /**
- * The receiving account a try shop set up on its last start, from the line every try stack logs
- * (`[ledger-direct-try] receiving account: r…`): its own testnet wallet, or LD_TESTNET_ACCOUNT. The
- * last such line wins, because a restart with another account logs a new one.
+ * The lines a try stack logs its receiving accounts in, per chain:
+ * - XRPL: `[ledger-direct-try] receiving account: r…`, its own testnet wallet or LD_TESTNET_ACCOUNT;
+ * - Xahau: `[ledger-direct-try] receiving account r… (…); …; XAH to the shop's Xahau testnet account r…`,
+ *   which names a Xahau account only once the Xahau testnet answered on a start. A start without it
+ *   leaves the Xahau settings as they were, so the last line that names one is still the shop's.
  */
-export function tryAccountFromLog(log: string): string | undefined {
-  const matches = [...log.matchAll(/\[ledger-direct-try\] receiving account: ([A-Za-z0-9]+)/g)];
+const ACCOUNT_LINES: Record<TryChain, RegExp> = {
+  XRPL: /\[ledger-direct-try\] receiving account: ([A-Za-z0-9]+)/g,
+  XAHAU: /\[ledger-direct-try\] .*XAH to the shop's Xahau testnet account (r[A-Za-z0-9]+)/g,
+};
+
+/**
+ * The receiving account a try shop set up on a chain, from the lines above. The last such line
+ * wins, because a restart with another account logs a new one.
+ */
+export function tryAccountFromLog(log: string, chain: TryChain = 'XRPL'): string | undefined {
+  const matches = [...log.matchAll(ACCOUNT_LINES[chain])];
   return matches.at(-1)?.[1];
 }
 
@@ -91,12 +110,12 @@ export function tryLogSource(target: Target, selection: TrySelection = {}): { ar
   return { args: ['compose', ...files, ...project, 'logs', '--no-color', '--no-log-prefix', preset.service], cwd: selection.composeDir };
 }
 
-/** Reads the selected try shop's own receiving account from its log; undefined if it is not running or never logged one. */
-export async function tryShopAccount(target: Target, selection: TrySelection = {}): Promise<string | undefined> {
+/** Reads the selected try shop's own receiving account on a chain from its log; undefined if it is not running or never logged one. */
+export async function tryShopAccount(target: Target, selection: TrySelection = {}, chain: TryChain = 'XRPL'): Promise<string | undefined> {
   const { args, cwd } = tryLogSource(target, selection);
   try {
     const { stdout, stderr } = await run('docker', args, { cwd, maxBuffer: 32 * 1024 * 1024 });
-    return tryAccountFromLog(stdout + '\n' + stderr);
+    return tryAccountFromLog(stdout + '\n' + stderr, chain);
   } catch {
     return undefined;
   }

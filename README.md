@@ -439,6 +439,7 @@ shop, with nothing else to set:
 ld-e2e run --target shopware --try               # also: magento, woocommerce, prestashop
 ld-e2e run --target magento --try --cases PS-07  # a single case
 ld-e2e shop reset --target shopware --try        # back to the try shop's own account
+ld-e2e --chain XAHAU run --target woocommerce --try   # XAH on Xahau, against the same stack
 ```
 
 | Target | Shop | Compose project | Also set by `--try` |
@@ -455,7 +456,10 @@ shop. Command-line options still win: if `LD_TRY_PORT` moved the shop, pass `--b
 
 Afterwards the try shop goes back to its own receiving account. That is the account it logged on
 its last start (`[ledger-direct-try] receiving account: r…`), not the dev shop's from the wallet
-file. The try stacks run on the XRP Ledger testnet, so `--try` is XRPL only.
+file. The try stacks take XRP, RLUSD and USDC on the XRP Ledger testnet and XAH on the Xahau
+testnet, so `--try` works with `--chain XRPL` (the default) and `--chain XAHAU`. On Xahau the
+account to go back to is the one the set-up line names (`… XAH to the shop's Xahau testnet account
+r…`); a stack logs it once the Xahau testnet answered on a start.
 
 ## Recordings
 

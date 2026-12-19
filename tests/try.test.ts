@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createDriver } from '../src/drivers/factory.js';
-import { TRY_PRESETS, tryAccountFromLog, tryLogSource } from '../src/drivers/try.js';
+import { isTryChain, TRY_CHAINS, TRY_PRESETS, tryAccountFromLog, tryLogSource } from '../src/drivers/try.js';
 import { isolateEnv } from './env.js';
 
 /** The options a driver was built with; every driver keeps them in `options`. */
@@ -81,6 +81,41 @@ describe('tryAccountFromLog', () => {
 
   it('is undefined for a log without that line', () => {
     expect(tryAccountFromLog('Starting Apache\n')).toBeUndefined();
+  });
+
+  // What a try stack logs on a start where the Xahau testnet answered (install.php or setup.php),
+  // then the entrypoint's last line.
+  const start = (xrpl: string, xahau?: string): string =>
+    `[ledger-direct-try] receiving account ${xrpl} (the shop's own testnet wallet); XRP, RLUSD and USDC` +
+    (xahau ? `; XAH to the shop's Xahau testnet account ${xahau}` : '') +
+    `\n[ledger-direct-try] ready in 12 s\n[ledger-direct-try] receiving account: ${xrpl}\n`;
+
+  it('reads the Xahau account from the set-up line, and the XRPL account from its own line', () => {
+    const log = start('rXrplAccount1', 'rXahauAccount1');
+    expect(tryAccountFromLog(log, 'XAHAU')).toBe('rXahauAccount1');
+    expect(tryAccountFromLog(log, 'XRPL')).toBe('rXrplAccount1');
+    expect(tryAccountFromLog(log)).toBe('rXrplAccount1');
+  });
+
+  it('keeps the last Xahau account named when a later start did without one', () => {
+    // A start on which the Xahau testnet did not answer leaves the Xahau settings as they were.
+    const log = start('rXrplAccount1', 'rXahauAccount1') + start('rXrplAccount2', 'rXahauAccount2') + start('rXrplAccount3');
+    expect(tryAccountFromLog(log, 'XAHAU')).toBe('rXahauAccount2');
+    expect(tryAccountFromLog(log, 'XRPL')).toBe('rXrplAccount3');
+  });
+
+  it('is undefined on Xahau for a stack that never named a Xahau account', () => {
+    expect(tryAccountFromLog(start('rXrplAccount1'), 'XAHAU')).toBeUndefined();
+  });
+});
+
+describe('isTryChain', () => {
+  it('is the XRP Ledger and Xahau', () => {
+    expect(TRY_CHAINS).toEqual(['XRPL', 'XAHAU']);
+    expect(isTryChain('XRPL')).toBe(true);
+    expect(isTryChain('XAHAU')).toBe(true);
+    expect(isTryChain('STELLAR')).toBe(false);
+    expect(isTryChain('INTERLEDGER')).toBe(false);
   });
 });
 

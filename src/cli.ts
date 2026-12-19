@@ -14,7 +14,7 @@ import { checkIssuers, judgeIssuers, warn } from './chains/xrpl/reset.js';
 import { balances as xrplBalances, faucet, requireTrustlines, setTrustlines, walletFromSeed } from './chains/xrpl/wallets.js';
 import { optionalAddress, redact, requireSeed } from './config.js';
 import { createDriver, isTarget, TARGETS } from './drivers/factory.js';
-import { TRY_PRESETS, tryShopAccount, type TrySelection } from './drivers/try.js';
+import { isTryChain, TRY_PRESETS, tryShopAccount, type TryChain, type TrySelection } from './drivers/try.js';
 import type { Target } from './drivers/factory.js';
 import { DEFAULT_QUOTE_EXPIRY_SECONDS, defaultShopAccount, shopAccountVariables } from './runner/defaults.js';
 import { mergeIntoBody, readPrBody, writePrBody } from './report/pr.js';
@@ -273,19 +273,22 @@ cases
  * put it back afterwards. Without it a try run would restore the dev shop's account from testnet.env.
  */
 async function tryAccountOrFail(target: string, selection: TrySelection): Promise<string> {
-  assertTry(target);
-  const account = await tryShopAccount(target as Target, selection);
+  const on = assertTry(target);
+  const account = await tryShopAccount(target as Target, selection, on);
   if (!account) {
     const where = selection.container ?? (selection.composeDir ? `the stack in ${selection.composeDir}` : TRY_PRESETS[target as Target].container);
-    throw new Error(`--try: no receiving account in the log of ${where}. Is the try stack running? Start it with \`docker compose up -d --wait\` in dev/try`);
+    const xahau = on === 'XAHAU' ? ' A try shop logs its Xahau account once the Xahau testnet answered on a start: restart the stack when it did not.' : '';
+    throw new Error(`--try: no ${on} receiving account in the log of ${where}. Is the try stack running? Start it with \`docker compose up -d --wait\` in dev/try.${xahau}`);
   }
   return account;
 }
 
-/** Every --try invocation: a known target on the XRP Ledger, checked before any driver is built. */
-function assertTry(target: string): void {
+/** Every --try invocation: a known target on a chain the try stacks take, checked before any driver is built. */
+function assertTry(target: string): TryChain {
   if (!isTarget(target)) throw new Error(`no driver for ${target} — targets: ${TARGETS.join(', ')}`);
-  if (chain() !== 'XRPL') throw new Error('--try: the try stacks run on the XRP Ledger testnet only');
+  const on = chain();
+  if (!isTryChain(on)) throw new Error('--try: the try stacks run on the XRP Ledger and Xahau testnets only');
+  return on;
 }
 
 program
