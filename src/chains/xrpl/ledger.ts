@@ -25,7 +25,18 @@ export class XrplLedger implements Ledger {
   /**
    * @param funderSeed the treasury's seed, for a profile whose fresh accounts the treasury opens
    */
-  constructor(private readonly profile: XrplProfile = XRPL, private readonly funderSeed?: string) {
+  /** When the client was last handed out or last answered the check. */
+  private lastUsed = 0;
+
+  /**
+   * @param funderSeed the treasury's seed, for a profile whose fresh accounts the treasury opens
+   * @param check how long a client may sit unused before it is checked, and how long the check may take
+   */
+  constructor(
+    private readonly profile: XrplProfile = XRPL,
+    private readonly funderSeed?: string,
+    private readonly check: ConnectionCheck = DEFAULT_CONNECTION_CHECK,
+  ) {
     this.chain = profile.chain;
     this.nativeAsset = profile.nativeAsset;
   }
@@ -36,14 +47,35 @@ export class XrplLedger implements Ledger {
    * timed out, and PS-11 then found the socket CLOSING. A client that is
    * not connected any more is replaced, not reused.
    *
+   * A socket can also still read as connected and answer nothing: after the
+   * machine slept, the node has long dropped the connection, the socket has
+   * not noticed, and the first request on it runs into its timeout. A client
+   * that sat unused for longer than `check.idleMs` is therefore asked for a
+   * ping first, and replaced if the answer does not come within `check.answerMs`.
+   *
    * Only a client that was connected is ever replaced: one that is still
    * connecting is not stored yet, and every caller in the meantime shares the
-   * same attempt instead of aborting its handshake.
+   * same attempt (or the same check) instead of aborting its handshake.
    */
   async connect(): Promise<Client> {
-    if (this.client?.isConnected()) return this.client;
-    this.connecting ??= this.open().finally(() => (this.connecting = undefined));
+    const client = this.client;
+    if (client?.isConnected() && this.check.now() - this.lastUsed < this.check.idleMs) {
+      this.lastUsed = this.check.now();
+      return client;
+    }
+    this.connecting ??= this.checkOrOpen().finally(() => (this.connecting = undefined));
     return this.connecting;
+  }
+
+  private async checkOrOpen(): Promise<Client> {
+    const client = this.client;
+    if (client?.isConnected() && (await answersPing(client, this.check.answerMs))) {
+      this.lastUsed = this.check.now();
+      return client;
+    }
+    const opened = await this.open();
+    this.lastUsed = this.check.now();
+    return opened;
   }
 
   private async open(): Promise<Client> {
@@ -183,6 +215,39 @@ export function decimalTag(value: string | undefined, name: string): number | un
   if (value === undefined) return undefined;
   if (!/^\d{1,10}$/.test(value)) throw new Error(`a ${name} on the XRP Ledger is a decimal number, got "${value}"`);
   return Number.parseInt(value, 10);
+}
+
+/** When XrplLedger.connect() checks a reused client, and how long it waits for the answer. */
+export interface ConnectionCheck {
+  /** A client unused for this long is asked for a ping before it is handed out again. */
+  idleMs: number;
+  /** A ping not answered within this time counts as a dead connection. */
+  answerMs: number;
+  now: () => number;
+}
+
+/**
+ * A minute unused: a run that asks the ledger more often than that is not slowed down, and one
+ * ping after a longer wait costs well under a second on the testnets.
+ */
+export const DEFAULT_CONNECTION_CHECK: ConnectionCheck = { idleMs: 60_000, answerMs: 5_000, now: Date.now };
+
+/**
+ * Whether the client's node answers a ping within `answerMs`. A ping that is still open when the
+ * time is up is left to xrpl.js's own timeout; its rejection is caught here.
+ */
+export async function answersPing(client: Client, answerMs: number): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<boolean>((resolve) => (timer = setTimeout(() => resolve(false), answerMs)));
+  const answered = client.request({ command: 'ping' }).then(
+    () => true,
+    () => false,
+  );
+  try {
+    return await Promise.race([answered, late]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
