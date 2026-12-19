@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `run --try` and `shop reset --try` take `--chain XAHAU`: the try shop's Xahau account is read from its set-up line.
 - The Magento driver has the refund methods, over the module's REST routes; RF-18 cancels before it pays
   where the platform cancels no paid order.
 - RF-08 and RF-12 fail when the shop does not withdraw their refund; a failed case keeps its own reason.
