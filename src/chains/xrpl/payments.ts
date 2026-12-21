@@ -29,6 +29,8 @@ export interface PaymentResult {
   explorer: string;
   from: string;
   ledgerIndex?: number;
+  /** What the submission had to do besides sending once, for the run's log. */
+  notes?: string[];
 }
 
 /**
@@ -40,7 +42,15 @@ export async function pay(client: Client, request: PaymentRequest, profile: Xrpl
   const wallet = walletFromSeed(request.seed);
   const tx = paymentTransaction(request, wallet.classicAddress, profile);
 
-  const response = await submitWithRetry(client, wallet, tx);
+  const notes: string[] = [];
+  let response: Awaited<ReturnType<typeof submitWithRetry>>;
+  try {
+    response = await submitWithRetry(client, wallet, tx, { log: (line) => notes.push(line) });
+  } catch (error) {
+    // A later attempt failed: what the earlier ones did still belongs in the run's log.
+    if (notes.length > 0 && error instanceof Error) error.message = `${error.message} (before: ${notes.join('; ')})`;
+    throw error;
+  }
   const meta = response.result.meta;
   const metaObject = typeof meta === 'object' && meta !== null ? (meta as { TransactionResult?: string; delivered_amount?: unknown }) : {};
 
@@ -55,6 +65,7 @@ export async function pay(client: Client, request: PaymentRequest, profile: Xrpl
     explorer: profile.explorerTx + response.result.hash,
     from: wallet.classicAddress,
     ledgerIndex: typeof response.result.ledger_index === 'number' ? response.result.ledger_index : undefined,
+    ...(notes.length > 0 ? { notes } : {}),
   };
 }
 
