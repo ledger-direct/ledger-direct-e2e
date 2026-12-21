@@ -77,6 +77,8 @@ export interface PaymentResult {
    * success nor a failure on record. It may still arrive, so sending it again may pay twice.
    */
   unconfirmed?: boolean;
+  /** What the submission had to do besides sending once, for the run's log (a resubmission, and why). */
+  notes?: string[];
 }
 
 /** Why a payment is not validated: it failed, or it was taken and never confirmed. The two call for different next steps. */

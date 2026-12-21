@@ -197,6 +197,7 @@ export class CaseContext {
 
   async pay(page: PaymentPageView, amount: string, asset: string = page.asset, extra: { partial?: boolean; sourceTag?: string } = {}): Promise<PaymentResult> {
     const result = await this.ledger.pay({ seed: this.payerSeed, to: page.destinationAccount, identifier: page.paymentIdentifier, amount, asset, partial: extra.partial, sourceTag: extra.sourceTag });
+    for (const note of result.notes ?? []) this.log(note);
     this.evidence.push({ kind: 'tx', text: `sent ${amount} ${asset} → ${result.result}`, hash: result.hash, explorer: result.explorer });
     this.log(`paid ${amount} ${asset}: ${result.result} ${result.hash}`);
     if (!result.validated) throw new Error(describeUnvalidated(result));

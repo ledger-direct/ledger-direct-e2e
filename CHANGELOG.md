@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- XRPL and Xahau: a transaction answered `tefPAST_SEQ` is submitted again only when a validated ledger shows
+  another transaction with its sequence; when the one that used it is its own, that one is waited for. A
+  resubmission is named in the run's log. On the Xahau testnet a payment was sent twice this way.
 - `run --try` and `shop reset --try` take `--chain XAHAU`: the try shop's Xahau account is read from its set-up line.
 - XRPL and Xahau: a ledger client that sat unused for a minute answers a ping before it is reused, or is replaced.
 - The Magento driver has the refund methods, over the module's REST routes; RF-18 cancels before it pays
