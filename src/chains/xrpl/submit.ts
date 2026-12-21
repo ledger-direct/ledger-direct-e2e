@@ -44,13 +44,15 @@ export async function submitWithRetry(client: Client, wallet: Wallet, tx: Submit
   const attempts = options.attempts ?? ATTEMPTS;
   for (let attempt = 1; ; attempt++) {
     // A copy per attempt: autofill writes Sequence, Fee and LastLedgerSequence into the object.
+    // The sequence autofill hands out is still free in this ledger: whatever uses it lies after.
+    const freeAt = await client.getLedgerIndex();
     const prepared = await client.autofill({ ...tx });
     const signed = wallet.sign(prepared);
     const submitted = await client.request({ command: 'submit', tx_blob: signed.tx_blob });
     const preliminary = submitted.result.engine_result;
     if (preliminary === RETRYABLE_RESULT && prepared.LastLedgerSequence !== undefined) {
       const pollMs = options.pollMs ?? POLL_MS;
-      const taken = await whoUsedTheSequence(client, wallet.classicAddress, prepared.Sequence, signed.hash, prepared.LastLedgerSequence, pollMs);
+      const taken = await whoUsedTheSequence(client, wallet.classicAddress, prepared.Sequence, signed.hash, { freeAt, last: prepared.LastLedgerSequence }, pollMs);
       if (taken.by === 'ours') {
         options.log?.(`sequence ${prepared.Sequence} answered ${preliminary}, but the transaction that used it is ours (${signed.hash}); not resubmitted`);
         return taken.validated ?? waitForValidation(client, signed.hash, prepared.LastLedgerSequence, preliminary, pollMs);
@@ -73,16 +75,17 @@ type SequenceUser = { by: 'ours'; validated?: TxResponse } | { by: 'another' };
 
 /**
  * Which transaction used `sequence` of `account`: ours (`hash`) or another one, read from
- * validated ledgers only. Looked for again every `pollMs` until one of them shows; once
- * `lastLedger` has passed without ours, ours can no longer apply.
+ * validated ledgers only, from `ledgers.freeAt` (the sequence was still free there) on. Looked
+ * for again every `pollMs` until one of them shows; once `ledgers.last` has passed without ours,
+ * ours can no longer apply.
  */
-async function whoUsedTheSequence(client: Client, account: string, sequence: number | undefined, hash: string, lastLedger: number, pollMs: number): Promise<SequenceUser> {
+async function whoUsedTheSequence(client: Client, account: string, sequence: number | undefined, hash: string, ledgers: { freeAt: number; last: number }, pollMs: number): Promise<SequenceUser> {
   for (;;) {
     const ours = await lookup(client, hash);
     if (ours?.result.validated) return { by: 'ours', validated: ours };
-    const used = await validatedHashWithSequence(client, account, sequence);
+    const used = await validatedHashWithSequence(client, account, sequence, ledgers.freeAt);
     if (used !== undefined) return used === hash ? { by: 'ours' } : { by: 'another' };
-    if ((await client.getLedgerIndex()) > lastLedger) {
+    if ((await client.getLedgerIndex()) > ledgers.last) {
       const last = await lookup(client, hash);
       return last?.result.validated ? { by: 'ours', validated: last } : { by: 'another' };
     }
@@ -93,17 +96,22 @@ async function whoUsedTheSequence(client: Client, account: string, sequence: num
 interface SentFields { Account?: string; Sequence?: number; hash?: string }
 
 /**
- * The hash of the validated transaction `account` sent with this sequence, among its latest ones.
- * `account_tx` also lists what others sent to the account; their sequences are their own.
+ * The hash of the validated transaction `account` sent with this sequence, in its history from
+ * ledger `since` on, page by page to the end. `account_tx` also lists what others sent to the
+ * account; their sequences are their own.
  */
-async function validatedHashWithSequence(client: Client, account: string, sequence: number | undefined): Promise<string | undefined> {
+async function validatedHashWithSequence(client: Client, account: string, sequence: number | undefined, since: number): Promise<string | undefined> {
   if (sequence === undefined) return undefined;
-  const answer = await client.request({ command: 'account_tx', account, ledger_index_min: -1, ledger_index_max: -1, limit: 20, forward: false });
-  for (const raw of answer.result.transactions as unknown[]) {
-    const e = raw as { hash?: string; validated?: boolean; tx_json?: SentFields; tx?: SentFields };
-    const tx = e.tx_json ?? e.tx;
-    if (e.validated === true && tx?.Account === account && tx.Sequence === sequence) return String(e.hash ?? tx.hash ?? '');
-  }
+  let marker: unknown;
+  do {
+    const answer = await client.request({ command: 'account_tx', account, ledger_index_min: since, ledger_index_max: -1, limit: 200, forward: false, ...(marker === undefined ? {} : { marker }) });
+    for (const raw of answer.result.transactions as unknown[]) {
+      const e = raw as { hash?: string; validated?: boolean; tx_json?: SentFields; tx?: SentFields };
+      const tx = e.tx_json ?? e.tx;
+      if (e.validated === true && tx?.Account === account && tx.Sequence === sequence) return String(e.hash ?? tx.hash ?? '');
+    }
+    marker = answer.result.marker;
+  } while (marker !== undefined);
   return undefined;
 }
 

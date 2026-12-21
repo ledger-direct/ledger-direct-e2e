@@ -12,19 +12,21 @@ interface Script {
   submits: string[];
   /** Per `tx` lookup: validated or not yet; missing entries mean txnNotFound. */
   lookups?: (boolean | 'missing')[];
-  /** Validated ledger index per getLedgerIndex() call. */
+  /** Validated ledger index per getLedgerIndex() call, the one before each autofill included. */
   ledgers?: number[];
   /**
    * Per `account_tx` call: the sender's validated transactions. `OURS` stands for the hash of
    * the transaction submitted last. Missing entries mean none.
    */
-  accountTx?: { sequence: number; hash: string; account?: string }[][];
+  accountTx?: (Entry[] | { page: Entry[]; more: true })[];
 }
+
+interface Entry { sequence: number; hash: string; account?: string }
 
 /** A stand-in for the parts of xrpl.Client the submit path uses, scripted per test. */
 function fakeClient(script: Script) {
   let sequence = 10;
-  const calls = { autofill: 0, submit: 0, lookups: 0, accountTx: 0, sequences: [] as number[], hashes: [] as string[] };
+  const calls = { autofill: 0, submit: 0, lookups: 0, accountTx: 0, sequences: [] as number[], hashes: [] as string[], historyFrom: [] as number[], markers: [] as unknown[] };
   const lookups = [...(script.lookups ?? [])];
   const accountTx = [...(script.accountTx ?? [])];
   const ledgers = [...(script.ledgers ?? [])];
@@ -35,7 +37,7 @@ function fakeClient(script: Script) {
       calls.sequences.push(prepared.Sequence);
       return prepared;
     },
-    async request(req: { command: string; transaction?: string; tx_blob?: string }) {
+    async request(req: { command: string; transaction?: string; tx_blob?: string; ledger_index_min?: number; marker?: unknown }) {
       if (req.command === 'submit') {
         calls.hashes.push(hashes.hashSignedTx(req.tx_blob!));
         const engine = script.submits[calls.submit++];
@@ -49,9 +51,13 @@ function fakeClient(script: Script) {
       }
       if (req.command === 'account_tx') {
         calls.accountTx += 1;
-        const entries = accountTx.shift() ?? [];
+        calls.historyFrom.push(req.ledger_index_min!);
+        if (req.marker !== undefined) calls.markers.push(req.marker);
+        const next = accountTx.shift() ?? [];
+        const entries = Array.isArray(next) ? next : next.page;
         const ours = calls.hashes[calls.hashes.length - 1];
-        return { result: { transactions: entries.map((e) => ({ validated: true, hash: e.hash === 'OURS' ? ours : e.hash, tx_json: { Account: e.account ?? wallet.classicAddress, Sequence: e.sequence } })) } };
+        const transactions = entries.map((e) => ({ validated: true, hash: e.hash === 'OURS' ? ours : e.hash, tx_json: { Account: e.account ?? wallet.classicAddress, Sequence: e.sequence } }));
+        return { result: Array.isArray(next) ? { transactions } : { transactions, marker: `after-${calls.accountTx}` } };
       }
       throw new Error(`unexpected ${req.command}`);
     },
@@ -109,6 +115,20 @@ describe('submitWithRetry', () => {
     expect(calls.submit).toBe(1);
   });
 
+  it('reads the sender\'s history from the ledger the sequence was free in, to its last page', async () => {
+    const incoming = Array.from({ length: 20 }, (_, i) => ({ sequence: 900 + i, hash: `IN${i}`, account: 'rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe' }));
+    const { client, calls } = fakeClient({
+      submits: ['tefPAST_SEQ', 'tesSUCCESS'],
+      lookups: ['missing', true],
+      ledgers: [80],
+      accountTx: [{ page: incoming, more: true }, [{ sequence: 10, hash: 'OTHER' }]],
+    });
+    await submitWithRetry(client, wallet, tx, fast);
+    expect(calls.historyFrom).toEqual([80, 80]);
+    expect(calls.markers).toEqual(['after-1']);
+    expect(calls.submit).toBe(2);
+  });
+
   it('looks again until a validated ledger shows who used the sequence', async () => {
     const { client, calls } = fakeClient({
       submits: ['tefPAST_SEQ', 'tesSUCCESS'],
@@ -121,7 +141,7 @@ describe('submitWithRetry', () => {
   });
 
   it('resubmits once its LastLedgerSequence has passed without its own transaction', async () => {
-    const { client, calls } = fakeClient({ submits: ['tefPAST_SEQ', 'tesSUCCESS'], lookups: ['missing', 'missing', true], ledgers: [101] });
+    const { client, calls } = fakeClient({ submits: ['tefPAST_SEQ', 'tesSUCCESS'], lookups: ['missing', 'missing', true], ledgers: [80, 101] });
     await submitWithRetry(client, wallet, tx, fast);
     expect(calls.submit).toBe(2);
     expect(calls.sequences).toEqual([10, 11]);
@@ -172,13 +192,13 @@ describe('submitWithRetry', () => {
   });
 
   it('fails once LastLedgerSequence has passed without validation', async () => {
-    const { client } = fakeClient({ submits: ['tesSUCCESS'], lookups: ['missing', 'missing'], ledgers: [101] });
+    const { client } = fakeClient({ submits: ['tesSUCCESS'], lookups: ['missing', 'missing'], ledgers: [80, 101] });
     await expect(submitWithRetry(client, wallet, tx, fast)).rejects.toThrow('was not validated by ledger 100');
   });
 
   it('still finds a transaction validated in exactly LastLedgerSequence', async () => {
     // First lookup misses, the ledger then reads past the bound, the final lookup finds it.
-    const { client } = fakeClient({ submits: ['tesSUCCESS'], lookups: ['missing', true], ledgers: [101] });
+    const { client } = fakeClient({ submits: ['tesSUCCESS'], lookups: ['missing', true], ledgers: [80, 101] });
     const response = await submitWithRetry(client, wallet, tx, fast);
     expect(response.result.validated).toBe(true);
   });
