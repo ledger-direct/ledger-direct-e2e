@@ -48,15 +48,17 @@ export async function submitWithRetry(client: Client, wallet: Wallet, tx: Submit
     const signed = wallet.sign(prepared);
     const submitted = await client.request({ command: 'submit', tx_blob: signed.tx_blob });
     const preliminary = submitted.result.engine_result;
-    if (preliminary === RETRYABLE_RESULT && attempt < attempts && prepared.LastLedgerSequence !== undefined) {
+    if (preliminary === RETRYABLE_RESULT && prepared.LastLedgerSequence !== undefined) {
       const pollMs = options.pollMs ?? POLL_MS;
       const taken = await whoUsedTheSequence(client, wallet.classicAddress, prepared.Sequence, signed.hash, prepared.LastLedgerSequence, pollMs);
-      if (taken === 'ours') {
+      if (taken.by === 'ours') {
         options.log?.(`sequence ${prepared.Sequence} answered ${preliminary}, but the transaction that used it is ours (${signed.hash}); not resubmitted`);
-        return waitForValidation(client, signed.hash, prepared.LastLedgerSequence, preliminary, pollMs);
+        return taken.validated ?? waitForValidation(client, signed.hash, prepared.LastLedgerSequence, preliminary, pollMs);
       }
-      options.log?.(`sequence ${prepared.Sequence} was taken by another transaction (${preliminary}); resubmitting with a fresh one (attempt ${attempt + 1} of ${attempts})`);
-      continue;
+      if (attempt < attempts) {
+        options.log?.(`sequence ${prepared.Sequence} was taken by another transaction (${preliminary}); resubmitting with a fresh one (attempt ${attempt + 1} of ${attempts})`);
+        continue;
+      }
     }
     if (preliminary.startsWith('tem') || preliminary.startsWith('tef')) {
       throw new SubmitError(`Transaction failed, ${preliminary}: ${submitted.result.engine_result_message}`, preliminary);
@@ -66,31 +68,34 @@ export async function submitWithRetry(client: Client, wallet: Wallet, tx: Submit
   }
 }
 
+/** Ours comes with its validated answer when the lookup that found it already has one. */
+type SequenceUser = { by: 'ours'; validated?: TxResponse } | { by: 'another' };
+
 /**
  * Which transaction used `sequence` of `account`: ours (`hash`) or another one, read from
  * validated ledgers only. Looked for again every `pollMs` until one of them shows; once
  * `lastLedger` has passed without ours, ours can no longer apply.
  */
-async function whoUsedTheSequence(client: Client, account: string, sequence: number | undefined, hash: string, lastLedger: number, pollMs: number): Promise<'ours' | 'another'> {
+async function whoUsedTheSequence(client: Client, account: string, sequence: number | undefined, hash: string, lastLedger: number, pollMs: number): Promise<SequenceUser> {
   for (;;) {
     const ours = await lookup(client, hash);
-    if (ours?.result.validated) return 'ours';
+    if (ours?.result.validated) return { by: 'ours', validated: ours };
     const used = await validatedHashWithSequence(client, account, sequence);
-    if (used !== undefined) return used === hash ? 'ours' : 'another';
+    if (used !== undefined) return used === hash ? { by: 'ours' } : { by: 'another' };
     if ((await client.getLedgerIndex()) > lastLedger) {
       const last = await lookup(client, hash);
-      return last?.result.validated ? 'ours' : 'another';
+      return last?.result.validated ? { by: 'ours', validated: last } : { by: 'another' };
     }
     await sleep(pollMs);
   }
 }
 
+interface SentFields { Account?: string; Sequence?: number; hash?: string }
+
 /**
  * The hash of the validated transaction `account` sent with this sequence, among its latest ones.
  * `account_tx` also lists what others sent to the account; their sequences are their own.
  */
-interface SentFields { Account?: string; Sequence?: number; hash?: string }
-
 async function validatedHashWithSequence(client: Client, account: string, sequence: number | undefined): Promise<string | undefined> {
   if (sequence === undefined) return undefined;
   const answer = await client.request({ command: 'account_tx', account, ledger_index_min: -1, ledger_index_max: -1, limit: 20, forward: false });

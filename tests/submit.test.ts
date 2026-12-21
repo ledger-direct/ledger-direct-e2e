@@ -130,13 +130,31 @@ describe('submitWithRetry', () => {
   it('gives up after the last attempt and names the result', async () => {
     const { client, calls } = fakeClient({
       submits: ['tefPAST_SEQ', 'tefPAST_SEQ', 'tefPAST_SEQ'],
-      lookups: ['missing', 'missing'],
-      accountTx: [[{ sequence: 10, hash: 'A' }], [{ sequence: 11, hash: 'B' }]],
+      lookups: ['missing', 'missing', 'missing'],
+      accountTx: [[{ sequence: 10, hash: 'A' }], [{ sequence: 11, hash: 'B' }], [{ sequence: 12, hash: 'C' }]],
     });
     const error = await submitWithRetry(client, wallet, tx, fast).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(SubmitError);
     expect((error as SubmitError).preliminary).toBe('tefPAST_SEQ');
     expect(calls.submit).toBe(3);
+  });
+
+  it('returns its own transaction when the last attempt answers tefPAST_SEQ and is applied', async () => {
+    const { client, calls } = fakeClient({
+      submits: ['tefPAST_SEQ', 'tefPAST_SEQ', 'tefPAST_SEQ'],
+      lookups: ['missing', 'missing', true],
+      accountTx: [[{ sequence: 10, hash: 'A' }], [{ sequence: 11, hash: 'B' }]],
+    });
+    const response = await submitWithRetry(client, wallet, tx, fast);
+    expect(calls.submit).toBe(3);
+    expect(response.result.hash).toBe(calls.hashes[2]);
+  });
+
+  it('returns the validated answer it already has instead of asking again', async () => {
+    const { client, calls } = fakeClient({ submits: ['tefPAST_SEQ'], lookups: [true] });
+    const response = await submitWithRetry(client, wallet, tx, fast);
+    expect(calls.lookups).toBe(1);
+    expect(response.result.hash).toBe(calls.hashes[0]);
   });
 
   it('never resubmits terPRE_SEQ: rippled may still apply it, a second one could pay twice', async () => {
