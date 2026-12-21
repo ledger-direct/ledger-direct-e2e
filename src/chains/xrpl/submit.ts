@@ -85,14 +85,19 @@ async function whoUsedTheSequence(client: Client, account: string, sequence: num
   }
 }
 
-/** The hash of the validated transaction of `account` with this sequence, among its latest ones. */
+/**
+ * The hash of the validated transaction `account` sent with this sequence, among its latest ones.
+ * `account_tx` also lists what others sent to the account; their sequences are their own.
+ */
+interface SentFields { Account?: string; Sequence?: number; hash?: string }
+
 async function validatedHashWithSequence(client: Client, account: string, sequence: number | undefined): Promise<string | undefined> {
   if (sequence === undefined) return undefined;
   const answer = await client.request({ command: 'account_tx', account, ledger_index_min: -1, ledger_index_max: -1, limit: 20, forward: false });
   for (const raw of answer.result.transactions as unknown[]) {
-    const e = raw as { hash?: string; validated?: boolean; tx_json?: { Sequence?: number; hash?: string }; tx?: { Sequence?: number; hash?: string } };
+    const e = raw as { hash?: string; validated?: boolean; tx_json?: SentFields; tx?: SentFields };
     const tx = e.tx_json ?? e.tx;
-    if (e.validated === true && tx?.Sequence === sequence) return String(e.hash ?? tx.hash ?? '');
+    if (e.validated === true && tx?.Account === account && tx.Sequence === sequence) return String(e.hash ?? tx.hash ?? '');
   }
   return undefined;
 }

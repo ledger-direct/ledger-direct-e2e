@@ -93,6 +93,7 @@ export class CaseContext {
   async payAsMerchant(payment: MerchantPayment): Promise<PaymentResult> {
     if (this.merchantSeed === undefined) throw new Error('this run does not hold the key of the shop\'s receiving account: nobody here can pay as the merchant');
     const result = await this.ledger.pay({ seed: this.merchantSeed, to: payment.to, identifier: payment.identifier, amount: payment.amount, asset: payment.asset, invoiceId: payment.invoiceId });
+    this.logNotes(result);
     this.evidence.push({ kind: 'tx', text: `merchant sent ${payment.amount} ${payment.asset}${payment.identifier === undefined ? ', no tag' : `, tag ${payment.identifier}`} → ${result.result}`, hash: result.hash, explorer: result.explorer });
     this.log(`merchant paid ${payment.amount} ${payment.asset}: ${result.result} ${result.hash}`);
     if (!result.validated) throw new Error(describeUnvalidated(result));
@@ -146,9 +147,15 @@ export class CaseContext {
     }
   }
 
+  /** What the submission had to do besides sending once (a resubmission, and why). */
+  private logNotes(result: PaymentResult): void {
+    for (const note of result.notes ?? []) this.log(note);
+  }
+
   /** One payment, noted as evidence; a payment that is not validated fails the case. */
   private async send(seed: string, payment: { to: string; identifier?: string; amount: string; asset: string; sourceTag?: string; partial?: boolean }, what: string): Promise<PaymentResult> {
     const result = await this.ledger.pay({ seed, ...payment });
+    this.logNotes(result);
     this.evidence.push({ kind: 'tx', text: `${what} → ${result.result}`, hash: result.hash, explorer: result.explorer });
     this.log(`${what}: ${result.result} ${result.hash}`);
     if (!result.validated) throw new Error(describeUnvalidated(result));
@@ -197,7 +204,7 @@ export class CaseContext {
 
   async pay(page: PaymentPageView, amount: string, asset: string = page.asset, extra: { partial?: boolean; sourceTag?: string } = {}): Promise<PaymentResult> {
     const result = await this.ledger.pay({ seed: this.payerSeed, to: page.destinationAccount, identifier: page.paymentIdentifier, amount, asset, partial: extra.partial, sourceTag: extra.sourceTag });
-    for (const note of result.notes ?? []) this.log(note);
+    this.logNotes(result);
     this.evidence.push({ kind: 'tx', text: `sent ${amount} ${asset} → ${result.result}`, hash: result.hash, explorer: result.explorer });
     this.log(`paid ${amount} ${asset}: ${result.result} ${result.hash}`);
     if (!result.validated) throw new Error(describeUnvalidated(result));

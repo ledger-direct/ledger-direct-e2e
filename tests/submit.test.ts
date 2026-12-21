@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { hashes, Wallet, type Client, type Payment } from 'xrpl';
+import { pay } from '../src/chains/xrpl/payments.js';
 import { submitWithRetry, SubmitError } from '../src/chains/xrpl/submit.js';
 
 // Fresh random wallets only — never anything derived from a real seed.
@@ -17,7 +18,7 @@ interface Script {
    * Per `account_tx` call: the sender's validated transactions. `OURS` stands for the hash of
    * the transaction submitted last. Missing entries mean none.
    */
-  accountTx?: { sequence: number; hash: string }[][];
+  accountTx?: { sequence: number; hash: string; account?: string }[][];
 }
 
 /** A stand-in for the parts of xrpl.Client the submit path uses, scripted per test. */
@@ -50,7 +51,7 @@ function fakeClient(script: Script) {
         calls.accountTx += 1;
         const entries = accountTx.shift() ?? [];
         const ours = calls.hashes[calls.hashes.length - 1];
-        return { result: { transactions: entries.map((e) => ({ validated: true, hash: e.hash === 'OURS' ? ours : e.hash, tx_json: { Sequence: e.sequence } })) } };
+        return { result: { transactions: entries.map((e) => ({ validated: true, hash: e.hash === 'OURS' ? ours : e.hash, tx_json: { Account: e.account ?? wallet.classicAddress, Sequence: e.sequence } })) } };
       }
       throw new Error(`unexpected ${req.command}`);
     },
@@ -94,6 +95,16 @@ describe('submitWithRetry', () => {
 
   it('takes its own transaction from the sender\'s validated ledger history as well', async () => {
     const { client, calls } = fakeClient({ submits: ['tefPAST_SEQ', 'tesSUCCESS'], lookups: ['missing', true], accountTx: [[{ sequence: 10, hash: 'OURS' }]] });
+    await submitWithRetry(client, wallet, tx, fast);
+    expect(calls.submit).toBe(1);
+  });
+
+  it('does not take what another account sent it, with the same sequence number, for the sequence used', async () => {
+    const { client, calls } = fakeClient({
+      submits: ['tefPAST_SEQ', 'tesSUCCESS'],
+      lookups: ['missing', true],
+      accountTx: [[{ sequence: 10, hash: 'INCOMING', account: 'rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe' }, { sequence: 10, hash: 'OURS' }]],
+    });
     await submitWithRetry(client, wallet, tx, fast);
     expect(calls.submit).toBe(1);
   });
@@ -152,5 +163,13 @@ describe('submitWithRetry', () => {
     const { client } = fakeClient({ submits: ['tesSUCCESS'], lookups: ['missing', true], ledgers: [101] });
     const response = await submitWithRetry(client, wallet, tx, fast);
     expect(response.result.validated).toBe(true);
+  });
+});
+
+describe('pay', () => {
+  it('names a resubmission in the error when a later attempt fails', async () => {
+    const { client } = fakeClient({ submits: ['tefPAST_SEQ', 'temMALFORMED'], lookups: ['missing'], accountTx: [[{ sequence: 10, hash: 'OTHER' }]] });
+    // A seed made up for this test only, held in memory: the fake client sends nothing.
+    await expect(pay(client, { seed: wallet.seed!, to: tx.Destination, amount: '0.001', asset: 'XRP' })).rejects.toThrow(/temMALFORMED.*before: sequence 10 was taken by another transaction/);
   });
 });
