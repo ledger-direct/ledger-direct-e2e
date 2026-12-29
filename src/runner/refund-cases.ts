@@ -476,7 +476,13 @@ const REFUND_CASES: Record<string, CaseRunner> = {
 
   'RF-06': async (ctx) => {
     await ctx.withOwnCustomer({ trustlines: false }, async (customer) => {
-      const { order, paid } = await settledOrder(ctx, { pay: (page) => customer.pay(page, page.amountDisplayed) });
+      const { order, paid } = await settledOrder(ctx, {
+        pay: async (page) => {
+          // What the account opens with is no measure: on Xahau the treasury opens it with 20 XAH, less than an order there.
+          await customer.fund(page.amountDisplayed, page.asset);
+          return customer.pay(page, page.amountDisplayed);
+        },
+      });
       const payment = await received(ctx, order, paid.hash);
       ctx.expect(payment.sender === customer.address, 'the shop names the case\'s own customer as the sender');
 

@@ -78,7 +78,8 @@ is not signed, also when the shop's record names the same one. RF-04 needs an is
 the chain and a receiving account that can hold it. RF-05 and RF-06 change the customer's account, so
 they pay from an account of their own, made for the case and sent back to the treasury afterwards, never
 from the treasury: RF-05 has the treasury send it exactly the order's token, pays the order with it and
-gives the trust line up (it needs an issued asset), RF-06 pays an order and then sets `RequireDest`.
+gives the trust line up (it needs an issued asset), RF-06 has the treasury send it the order's amount,
+pays the order and then sets `RequireDest`.
 RF-10 pays with a `SourceTag`. These three preview a refund and create none. RF-09 is RF-01 on Xahau
 and runs on a Xahau run only (`--chain XAHAU`); a run on another chain records it as skipped. RF-15
 runs the shop's scheduler and reads the list of received payments, which asks no node, so nothing but

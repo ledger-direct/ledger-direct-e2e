@@ -26,7 +26,9 @@ import type { Driver, PaymentPageView, PlacedOrder, ReceivedPaymentView, RefundA
  * hold passed first, so a held order is `refund` (`open` or `executed`) whatever arrived.
  *
  * The ledger knows, besides the two keys, the accounts a case makes for itself (createFresh after
- * the run's receiving account): their trust lines, their balances in tokens and `RequireDest`.
+ * the run's receiving account): their trust lines, their balances, `RequireDest`. Such an account
+ * opens with the reserve and a little for fees, as the treasury opens one on Xahau; a case that pays
+ * from it has the treasury send what it pays (OPENING).
  * The shop asks it about the destination, as the core's preview does: a sender that requires a tag
  * or a payment with a source tag is not paid back without one, an account the ledger does not know
  * gets no refund below the reserve, and a token goes back only to an account with the trust line.
@@ -76,8 +78,8 @@ interface Order { id: string; reference: string; secret: string; asset: string; 
 /** `createdLedger`: the newest ledger when the refund was created; a payment in it is before the refund. */
 interface Refund extends RefundRecord { orderId: string; sourceHash: string; assetCode: string; createdLedger: number }
 
-/** An account a case made for itself: its trust lines with their balances, and `RequireDest`. */
-interface OwnAccount { wallet: Wallet; requireDest: boolean; lines: Map<string, bigint> }
+/** An account a case made for itself: its native balance, its trust lines with their balances, and `RequireDest`. */
+interface OwnAccount { wallet: Wallet; requireDest: boolean; native: bigint; lines: Map<string, bigint> }
 
 /** Where a refund goes, as the core reads the request: the account, the tag (null for none) and how the account came to be named. */
 interface Destination { account: string; tag: string | null; origin: 'sender' | 'stated' }
@@ -85,6 +87,8 @@ interface Destination { account: string; tag: string | null; origin: 'sender' | 
 const OPEN = ['open', 'paid_partially'];
 /** The ledger's base reserve: a payment of less does not open an account. */
 const RESERVE = '1';
+/** What an account a case makes holds at first: the reserve and fees, less than an order costs. */
+const OPENING = '1.5';
 /** Who the shop names as the creator of a refund: the user the driver logs in with. */
 const USER = 'admin';
 
@@ -177,24 +181,28 @@ export class RefundShop {
         }
         const wallet = Wallet.generate();
         const lines = new Map(options.trustlines ? this.assetCodes().filter(issued).map((code) => [code, 0n] as const) : []);
-        this.own.set(wallet.classicAddress, { wallet, requireDest: false, lines });
+        this.own.set(wallet.classicAddress, { wallet, requireDest: false, native: units(OPENING), lines });
         return { address: wallet.classicAddress, seed: wallet.seed!, trustlines: Object.fromEntries([...lines.keys()].map((code) => [code, 'tesSUCCESS'])) };
       },
       addressOf: (seed: string) => this.signer(seed).classicAddress,
       balances: async (address: string): Promise<Balances> => {
         const account = this.own.get(address);
         const lines = account ? [...account.lines] : this.assetCodes().filter(issued).map((code) => [code, 0n] as const);
-        return { address, native: '100', tokens: Object.fromEntries(lines.map(([code, units]) => [code, text(units)])), trustlines: lines.map(([code]) => code) };
+        return { address, native: account ? text(account.native) : '100', tokens: Object.fromEntries(lines.map(([code, units]) => [code, text(units)])), trustlines: lines.map(([code]) => code) };
       },
       pay: async (request: PaymentRequest): Promise<PaymentResult> => {
         const signer = this.signer(request.seed);
         const hash = this.hex(64);
         const failed = (code: string): PaymentResult => ({ hash, result: code, validated: false, delivered: null, explorer: `https://explorer.invalid/${hash}`, from: signer.classicAddress });
-        // What the ledger refuses: a token from an account that does not hold it, to one without the line, a payment without the tag an account requires.
+        // What the ledger refuses: more of the native asset than an account holds above the reserve, a token from an account that does not hold it, to one without the line, a payment without the tag an account requires.
         const from = this.own.get(signer.classicAddress);
         const to = this.own.get(request.to);
         if (to?.requireDest && request.identifier === undefined) return failed('tecDST_TAG_NEEDED');
-        if (issued(request.asset)) {
+        if (!issued(request.asset)) {
+          if (from && from.native - units(RESERVE) < units(request.amount)) return failed('tecUNFUNDED_PAYMENT');
+          if (from) from.native -= units(request.amount);
+          if (to) to.native += units(request.amount);
+        } else {
           if (from && (from.lines.get(request.asset) ?? 0n) < units(request.amount)) return failed('tecPATH_PARTIAL');
           if (to && !to.lines.has(request.asset)) return failed('tecPATH_DRY');
           if (from) from.lines.set(request.asset, (from.lines.get(request.asset) as bigint) - units(request.amount));
