@@ -695,6 +695,15 @@ describe('the customer account of a case\'s own', () => {
     expect(own.lines.has('RLUSD')).toBe(false);
   });
 
+  it.each(['XRPL', 'XAHAU'] as const)('RF-06 on %s has the treasury send what the order asks, and pays all of it: both count against the budget', async (chain) => {
+    const shop = new RefundShop(chain);
+    const { result, spent } = await run('RF-06', shop);
+
+    expect(result.reason).toBeUndefined();
+    expect(result.outcome).toBe('pass');
+    expect(spent).toEqual({ [shop.nativeAsset]: '1.6' });
+  });
+
   it('RF-05 sends no token to an account for an order that is not quoted in it', async () => {
     const shop = new RefundShop();
     shop.faults.add('quotes-native');

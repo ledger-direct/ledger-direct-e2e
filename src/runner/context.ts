@@ -42,7 +42,7 @@ export interface MerchantPayment {
  */
 export interface OwnCustomer {
   readonly address: string;
-  /** The treasury sends the account what it is to pay with (RF-05: the order's token). A payment like any other. */
+  /** The treasury sends the account what it is to pay with (RF-05: the order's token, RF-06: the order's amount). A payment like any other. */
   fund(amount: string, asset: string): Promise<PaymentResult>;
   /** Pays an order's payment page from the account, as the customer: to the page's account, with its tag. */
   pay(page: PaymentPageView, amount: string, asset?: string): Promise<PaymentResult>;
