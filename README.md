@@ -318,6 +318,11 @@ shows an order as three windows side by side — what the customer sees, what th
 the ledger holds — and a demo stage. It has no logic of its own; it imports this package
 (`src/index.ts` is the public entry):
 
+npm reads `overrides` only from the project it installs. As long as `@stellar/stellar-sdk` pins axios
+1.20.0, a project that installs this package as a dependency needs the `axios` override from this
+`package.json` in its own; a checkout installed with `npm ci` here, as the plugins' E2E workflows do,
+has it.
+
 - `ShopSession` (`src/session.ts`) is the kernel of the MCP shop tools: one driver per target, the
   orders of this process, `payOrder()` for the displayed amount, half of it, the shortfall or another
   asset — always from the chain treasury, always through the spend guard.
