@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `axios`, which `@stellar/stellar-sdk` pins to 1.20.0, is overridden to `^1.22.0`, the first release without
+  GHSA-6746-99mh-37fc and GHSA-26pv-57r2-4g6r.
 - XRPL and Xahau: a transaction answered `tefPAST_SEQ` is submitted again only when a validated ledger shows
   another transaction with its sequence; when the one that used it is its own, that one is waited for. A
   resubmission is named in the run's log.
