@@ -46,7 +46,7 @@
     "ws": "^8.23.4"
   },
   "optionalDependencies": {
-    "puppeteer-core": "25.18.1"
+    "puppeteer-core": "26.3.0"
   },
   "overrides": {
     "axios": "^1.22.0"
